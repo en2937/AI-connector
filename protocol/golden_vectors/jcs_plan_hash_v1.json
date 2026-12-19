@@ -1,0 +1,101 @@
+{
+  "schema_version": "1.0",
+  "specification": "RFC 8785 (JCS) + SHA-256",
+  "hash_format": "sha256:<64-lowercase-hex>",
+  "vectors": [
+    {
+      "id": "rfc8785_section_3_2_3_utf16_key_order",
+      "description": "RFC 8785 Section 3.2.3 UTF-16 代码单元键排序向量（验证 😀 排在 \\ufb33 之前）",
+      "input_json": "{\"\\u20ac\":\"Euro Sign\",\"\\r\":\"Carriage Return\",\"\\ufb33\":\"Hebrew Letter Dalet With Dagesh\",\"1\":\"One\",\"\\ud83d\\ude00\":\"Emoji: Grinning Face\",\"\\u0080\":\"Control\",\"\\u00f6\":\"Latin Small Letter O With Diaeresis\"}",
+      "canonical_json": "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\":\"Control\",\"ö\":\"Latin Small Letter O With Diaeresis\",\"€\":\"Euro Sign\",\"😀\":\"Emoji: Grinning Face\",\"דּ\":\"Hebrew Letter Dalet With Dagesh\"}",
+      "sha256_hex": "5e321556d22018a9656991a9e94f77ec175fa193e52a2429d312f8419ec8b08c",
+      "plan_hash": "sha256:5e321556d22018a9656991a9e94f77ec175fa193e52a2429d312f8419ec8b08c"
+    },
+    {
+      "id": "rfc8785_numbers_edge_cases",
+      "description": "RFC 8785 数值序列化边界向量（-0.0、1e-6/1e-7、1e20/1e21、5e-324、333333333.33333329 与安全整数极值）",
+      "input_json": "{\"zero\":0,\"neg_zero\":-0.0,\"one\":1.0,\"e_minus_6\":1e-6,\"e_minus_7\":1e-7,\"threshold_low\":9.999999e-7,\"e_plus_20\":1e20,\"e_plus_21\":1e21,\"e_plus_30\":1e30,\"subnormal\":5e-324,\"repeating\":333333333.33333329,\"four_half\":4.50,\"two_milli\":2e-3,\"tiny\":1e-27,\"max_safe\":9007199254740991,\"min_safe\":-9007199254740991}",
+      "canonical_json": "{\"e_minus_6\":0.000001,\"e_minus_7\":1e-7,\"e_plus_20\":100000000000000000000,\"e_plus_21\":1e+21,\"e_plus_30\":1e+30,\"four_half\":4.5,\"max_safe\":9007199254740991,\"min_safe\":-9007199254740991,\"neg_zero\":0,\"one\":1,\"repeating\":333333333.3333333,\"subnormal\":5e-324,\"threshold_low\":9.999999e-7,\"tiny\":1e-27,\"two_milli\":0.002,\"zero\":0}",
+      "sha256_hex": "5025413b8f46c17b85d3158a3b0ee080cc2b406532916d5cc68f35901874f808",
+      "plan_hash": "sha256:5025413b8f46c17b85d3158a3b0ee080cc2b406532916d5cc68f35901874f808"
+    },
+    {
+      "id": "rfc8785_string_escaping_and_utf8",
+      "description": "RFC 8785 字符串控制字符转义、正斜杠原样保留、中文与 Emoji UTF-8 编码",
+      "input_json": "{\"null_ch\":\"\\u0000\",\"bs\":\"\\b\",\"tab\":\"\\t\",\"lf\":\"\\n\",\"vt\":\"\\u000b\",\"ff\":\"\\f\",\"cr\":\"\\r\",\"us\":\"\\u001f\",\"quote\":\"a\\\"b\",\"slash\":\"a/b/c\",\"backslash\":\"a\\\\b\",\"zh\":\"GPU 显存溢出，开启梯度检查点\",\"emoji\":\"🚀\"}",
+      "canonical_json": "{\"backslash\":\"a\\\\b\",\"bs\":\"\\b\",\"cr\":\"\\r\",\"emoji\":\"🚀\",\"ff\":\"\\f\",\"lf\":\"\\n\",\"null_ch\":\"\\u0000\",\"quote\":\"a\\\"b\",\"slash\":\"a/b/c\",\"tab\":\"\\t\",\"us\":\"\\u001f\",\"vt\":\"\\u000b\",\"zh\":\"GPU 显存溢出，开启梯度检查点\"}",
+      "sha256_hex": "25cde1b248638ae9a51fd6dcf0b7f24635c091d7c1af3cd3407b4ba3f3f7048f",
+      "plan_hash": "sha256:25cde1b248638ae9a51fd6dcf0b7f24635c091d7c1af3cd3407b4ba3f3f7048f"
+    },
+    {
+      "id": "nested_arrays_and_objects",
+      "description": "嵌套对象键重排与数组元素保序验证",
+      "input_json": "{\"z\":[3,1,{\"b\":2,\"a\":1},true,false,null],\"a\":{\"k2\":\"v2\",\"k1\":[10,20.5,-0.0]}}",
+      "canonical_json": "{\"a\":{\"k1\":[10,20.5,0],\"k2\":\"v2\"},\"z\":[3,1,{\"a\":1,\"b\":2},true,false,null]}",
+      "sha256_hex": "18c4abe1bafcf42b6822606a8fc98e905e72faf9bc00ef17585a4f5b47bf30af",
+      "plan_hash": "sha256:18c4abe1bafcf42b6822606a8fc98e905e72faf9bc00ef17585a4f5b47bf30af"
+    },
+    {
+      "id": "ai_connector_l3_bash_plan",
+      "description": "AI-connector 真实 L3 高危 Bash 审批封签载荷",
+      "input_json": "{\"version\":\"1.0\",\"session_id\":\"sess-lab-01\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm -rf checkpoints/exp01 && git push origin main\",\"timeout\":120},\"cwd\":\"/home/researcher/proj\"}",
+      "canonical_json": "{\"cwd\":\"/home/researcher/proj\",\"session_id\":\"sess-lab-01\",\"tool_input\":{\"command\":\"rm -rf checkpoints/exp01 && git push origin main\",\"timeout\":120},\"tool_name\":\"Bash\",\"version\":\"1.0\"}",
+      "sha256_hex": "8a975203a203fc5d7fb26c5dc3b570db6073a8c54a78d977bdc5651a2d158e41",
+      "plan_hash": "sha256:8a975203a203fc5d7fb26c5dc3b570db6073a8c54a78d977bdc5651a2d158e41"
+    },
+    {
+      "id": "ai_connector_l3_oom_recovery_plan",
+      "description": "AI-connector 真实科研 GPU OOM 修复预案审批载荷",
+      "input_json": "{\"version\":\"1.0\",\"session_id\":\"sess-gpu-a100-03\",\"tool_name\":\"edit_train_config\",\"tool_input\":{\"lr\":1e-5,\"batch_size\":16,\"gradient_checkpointing\":true,\"resume_from\":\"checkpoints/epoch_12.pt\"},\"options\":[\"降 batch_size 至 16 并开启梯度检查点续跑\",\"中止训练并保留现场日志\"]}",
+      "canonical_json": "{\"options\":[\"降 batch_size 至 16 并开启梯度检查点续跑\",\"中止训练并保留现场日志\"],\"session_id\":\"sess-gpu-a100-03\",\"tool_input\":{\"batch_size\":16,\"gradient_checkpointing\":true,\"lr\":0.00001,\"resume_from\":\"checkpoints/epoch_12.pt\"},\"tool_name\":\"edit_train_config\",\"version\":\"1.0\"}",
+      "sha256_hex": "a5fea495473df904b96b5d5bbeb348c5a57a74418dcc133adfb1c7916c772b89",
+      "plan_hash": "sha256:a5fea495473df904b96b5d5bbeb348c5a57a74418dcc133adfb1c7916c772b89"
+    }
+  ],
+  "equivalence_pairs": [
+    {
+      "id": "reordered_bash_plan",
+      "description": "键顺序与整数/浮点等价形式（60.0 与 60）",
+      "input_a_json": "{\n  \"tool_name\": \"Bash\",\n  \"session_id\": \"sess-eq-01\",\n  \"version\": \"1.0\",\n  \"tool_input\": { \"timeout\": 60.0, \"command\": \"python train.py --lr 1e-4\" }\n}",
+      "input_b_json": "{\"version\":\"1.0\",\"tool_input\":{\"command\":\"python train.py --lr 1e-4\",\"timeout\":60},\"session_id\":\"sess-eq-01\",\"tool_name\":\"Bash\"}",
+      "canonical_json": "{\"session_id\":\"sess-eq-01\",\"tool_input\":{\"command\":\"python train.py --lr 1e-4\",\"timeout\":60},\"tool_name\":\"Bash\",\"version\":\"1.0\"}",
+      "sha256_hex": "90c33687ea8f5bc6efe9b69896f86fd5ef2aa9c20a0569de85b3cfb83ac7fed5",
+      "plan_hash": "sha256:90c33687ea8f5bc6efe9b69896f86fd5ef2aa9c20a0569de85b3cfb83ac7fed5"
+    },
+    {
+      "id": "reordered_scientific_notation",
+      "description": "浮点科学计数法等价形式（0.0001 与 1e-4）与中文列表保序",
+      "input_a_json": "{\"options\":[\"方案A\",\"方案B\"],\"tool_input\":{\"lr\":0.0001,\"amp\":true},\"tool_name\":\"update_config\",\"session_id\":\"sess-eq-02\",\"version\":\"1.0\"}",
+      "input_b_json": "{ \"version\": \"1.0\", \"session_id\": \"sess-eq-02\", \"tool_name\": \"update_config\", \"tool_input\": { \"amp\": true, \"lr\": 1e-4 }, \"options\": [ \"方案A\", \"方案B\" ] }",
+      "canonical_json": "{\"options\":[\"方案A\",\"方案B\"],\"session_id\":\"sess-eq-02\",\"tool_input\":{\"amp\":true,\"lr\":0.0001},\"tool_name\":\"update_config\",\"version\":\"1.0\"}",
+      "sha256_hex": "7588a259b435d119995d6a1c2d4bd3a87a6cd6c9459634f7488add1f7b08be65",
+      "plan_hash": "sha256:7588a259b435d119995d6a1c2d4bd3a87a6cd6c9459634f7488add1f7b08be65"
+    }
+  ],
+  "invalid_cases": [
+    {
+      "id": "nan",
+      "description": "非有限浮点数 NaN 必须被拒绝"
+    },
+    {
+      "id": "infinity",
+      "description": "正无穷大 +Infinity 必须被拒绝"
+    },
+    {
+      "id": "neg_infinity",
+      "description": "负无穷大 -Infinity 必须被拒绝"
+    },
+    {
+      "id": "int_above_max_safe",
+      "description": "超出 2^53 - 1 (9007199254740992) 的大整数必须被拒绝"
+    },
+    {
+      "id": "int_below_min_safe",
+      "description": "低于 -(2^53 - 1) (-9007199254740992) 的小整数必须被拒绝"
+    },
+    {
+      "id": "lone_surrogate",
+      "description": "包含孤立 UTF-16 代理码点 (U+D800..U+DFFF) 的字符串或键必须被拒绝"
+    }
+  ]
+}

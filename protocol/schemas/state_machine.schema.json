@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-connector.dev/protocol/v1/state_machine.schema.json",
+  "title": "AI-connector 统一状态机与灯语震动映射",
+  "description": "定义 4 种离散状态（Running/Done/NeedApproval/Error）、整数状态码映射及状态流转帧。",
+  "$defs": {
+    "agent_state": {
+      "type": "string",
+      "enum": ["Running", "Done", "NeedApproval", "Error"],
+      "description": "统一状态机 4 种核心离散状态。"
+    },
+    "state_code": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 3,
+      "description": "跨语言与 BLE 紧凑编码：0=Running, 1=Done, 2=NeedApproval, 3=Error。"
+    },
+    "state_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "state_code",
+        "color_rgb",
+        "breath_mode",
+        "duration_ms",
+        "haptic_pattern"
+      ],
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/agent_state"
+        },
+        "state_code": {
+          "$ref": "#/$defs/state_code"
+        },
+        "color_rgb": {
+          "$ref": "common.schema.json#/$defs/rgb_color"
+        },
+        "breath_mode": {
+          "$ref": "common.schema.json#/$defs/breath_mode"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "持续时长（毫秒），0 表示持续保持直至状态切换。"
+        },
+        "haptic_pattern": {
+          "$ref": "common.schema.json#/$defs/haptic_pattern"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "state": { "const": "Running" } },
+            "required": ["state"]
+          },
+          "then": {
+            "properties": { "state_code": { "const": 0 } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "state": { "const": "Done" } },
+            "required": ["state"]
+          },
+          "then": {
+            "properties": { "state_code": { "const": 1 } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "state": { "const": "NeedApproval" } },
+            "required": ["state"]
+          },
+          "then": {
+            "properties": { "state_code": { "const": 2 } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "state": { "const": "Error" } },
+            "required": ["state"]
+          },
+          "then": {
+            "properties": { "state_code": { "const": 3 } }
+          }
+        }
+      ]
+    },
+    "state_transition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "session_id",
+        "from_state",
+        "to_state",
+        "timestamp"
+      ],
+      "properties": {
+        "protocol_version": {
+          "$ref": "common.schema.json#/$defs/protocol_version"
+        },
+        "session_id": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "from_state": {
+          "oneOf": [
+            { "$ref": "#/$defs/agent_state" },
+            { "type": "null" }
+          ]
+        },
+        "to_state": {
+          "$ref": "#/$defs/agent_state"
+        },
+        "timestamp": {
+          "$ref": "common.schema.json#/$defs/iso8601_timestamp"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 200
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/state_profile"
+}

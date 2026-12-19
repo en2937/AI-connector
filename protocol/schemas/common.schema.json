@@ -1,0 +1,196 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-connector.dev/protocol/v1/common.schema.json",
+  "title": "AI-connector 公共基础类型定义",
+  "description": "定义跨层共享的基础数据类型、标识符格式、风险等级、40 字短文本摘要上限与决策原因码。",
+  "$defs": {
+    "protocol_version": {
+      "type": "string",
+      "const": "1.0",
+      "description": "协议主次版本号，当前冻结为 1.0。"
+    },
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "跨进程请求、会话与事件唯一标识符。"
+    },
+    "iso8601_timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?(?:Z|[+-]\\d{2}:\\d{2})$",
+      "description": "带明确时区偏移或 UTC 后缀的 ISO-8601 时间戳。"
+    },
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "64 位小写十六进制 SHA-256 摘要。"
+    },
+    "plan_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "基于 RFC 8785 (JCS) 计算的不可变计划密码学摘要。"
+    },
+    "risk_level": {
+      "type": "string",
+      "enum": ["L1", "L2", "L3"],
+      "description": "风险分级：L1 低风险只读自动放行，L2 中风险可逆静默记录，L3 高危强制 HITL 审批。"
+    },
+    "voice_brief": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40,
+      "description": "语义压缩后的短文本摘要，长度为 1–40 个字符。"
+    },
+    "source_kind": {
+      "type": "string",
+      "enum": [
+        "claude_code_hook",
+        "antigravity_hook",
+        "deepseek_harness_hook",
+        "codex_hook",
+        "codex_app_server",
+        "mcp_server",
+        "cli_probe",
+        "pytorch_sdk",
+        "gateway",
+        "relay",
+        "hardware",
+        "agent_delegation"
+      ],
+      "description": "消息产生或转发的组件来源标识。"
+    },
+    "decision_behavior": {
+      "type": "string",
+      "enum": ["allow", "deny"],
+      "description": "审批决策动作：allow 放行，deny 拒绝。"
+    },
+    "decision_reason_code": {
+      "type": "string",
+      "enum": [
+        "auto_l1",
+        "auto_l2",
+        "human_approved",
+        "human_denied",
+        "timeout_fail_closed",
+        "relay_disconnected_fail_closed",
+        "plan_hash_mismatch_fail_closed",
+        "policy_denied",
+        "gateway_error_fail_closed"
+      ],
+      "description": "结构化决策原因码，明确区分正常放行/拒批与 Fail-Closed 安全中止。"
+    },
+    "rgb_color": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 255
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "三通道 RGB 颜色元组 [R, G, B]。"
+    },
+    "breath_mode": {
+      "type": "string",
+      "enum": ["off", "solid", "slow_breath", "fast_blink", "double_flash"],
+      "description": "LED 灯语闪烁或呼吸模式。"
+    },
+    "haptic_pattern": {
+      "type": "string",
+      "enum": ["none", "double_short", "rhythmic_long", "triple_urgent"],
+      "description": "线性马达（LRA）震动指纹波形。"
+    },
+    "agent_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+      "description": "多 Agent 注册中心内的唯一 Agent 标识（如 claude-code、antigravity、deepseek-harness），仅允许字母数字及 . _ : -，且首字符必须为字母或数字。"
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "Agent 任务总线内唯一任务标识，与既有 identifier 规则保持一致。"
+    },
+    "workspace_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "description": "任务允许操作的本地工作区路径（受控根目录内），严禁写入明文凭据。"
+    },
+    "agent_capability": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9._:-]*$",
+      "description": "Agent 能力标签（小写命名空间风格，如 code.edit、shell.exec、research.train）。"
+    },
+    "agent_task_status": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "running",
+        "waiting_approval",
+        "completed",
+        "failed",
+        "cancelled",
+        "timeout"
+      ],
+      "description": "Agent 任务生命周期状态；与统一状态机映射：queued/running->Running，waiting_approval->NeedApproval，completed->Done，failed/cancelled/timeout->Error。"
+    },
+    "task_error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9._:-]*$",
+          "description": "结构化错误码（如 timeout_fail_closed、depth_exceeded、policy_denied）。"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "脱敏后的错误说明，禁止写入密钥、Token 或敏感明文路径。"
+        },
+        "fail_closed": {
+          "type": "boolean",
+          "description": "是否由 Fail-Closed 安全中止触发。"
+        },
+        "retryable": {
+          "type": "boolean",
+          "description": "是否允许安全重试。"
+        }
+      },
+      "description": "Agent 任务结构化错误信息。"
+    },
+    "attachment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["auto", "image", "file"]
+        },
+        "caption": {
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "description": "本地待推送的图片或文件附件引用。"
+    }
+  }
+}

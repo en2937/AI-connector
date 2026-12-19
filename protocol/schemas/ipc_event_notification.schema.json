@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-connector.dev/protocol/v1/ipc_event_notification.schema.json",
+  "title": "本地 IPC 事件通知帧",
+  "description": "用于同步科研训练状态、Claude Code Notification/Stop 信号与故障告警的异步通知帧。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol_version",
+    "frame_type",
+    "event_id",
+    "session_id",
+    "source",
+    "event_type",
+    "state",
+    "severity",
+    "timestamp",
+    "voice_brief"
+  ],
+  "properties": {
+    "protocol_version": {
+      "$ref": "common.schema.json#/$defs/protocol_version"
+    },
+    "frame_type": {
+      "type": "string",
+      "const": "event_notification"
+    },
+    "event_id": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
+    "session_id": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
+    "source": {
+      "$ref": "common.schema.json#/$defs/source_kind"
+    },
+    "event_type": {
+      "type": "string",
+      "enum": [
+        "session_started",
+        "progress_update",
+        "task_completed",
+        "permission_prompt",
+        "idle_prompt",
+        "gpu_oom",
+        "loss_nan",
+        "metric_high",
+        "slurm_state_changed",
+        "process_exited",
+        "agent_error",
+        "heartbeat",
+        "task_created",
+        "task_started",
+        "task_progress",
+        "task_waiting_approval",
+        "task_failed",
+        "task_cancelled",
+        "task_timeout"
+      ]
+    },
+    "state": {
+      "$ref": "state_machine.schema.json#/$defs/agent_state"
+    },
+    "severity": {
+      "type": "string",
+      "enum": ["info", "warning", "error", "critical"]
+    },
+    "timestamp": {
+      "$ref": "common.schema.json#/$defs/iso8601_timestamp"
+    },
+    "voice_brief": {
+      "$ref": "common.schema.json#/$defs/voice_brief"
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 500
+    },
+    "task_id": {
+      "$ref": "common.schema.json#/$defs/task_id",
+      "description": "可选：多 Agent 任务总线任务 ID，用于将事件关联到既有委派任务。"
+    },
+    "parent_task_id": {
+      "oneOf": [
+        {
+          "$ref": "common.schema.json#/$defs/task_id"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "可选：父任务 ID（根任务为 null）。"
+    },
+    "root_task_id": {
+      "$ref": "common.schema.json#/$defs/task_id",
+      "description": "可选：委派树根任务 ID。"
+    },
+    "from_agent": {
+      "$ref": "common.schema.json#/$defs/agent_id",
+      "description": "可选：发起委派的 Agent。"
+    },
+    "to_agent": {
+      "$ref": "common.schema.json#/$defs/agent_id",
+      "description": "可选：执行任务的 Agent。"
+    },
+    "operator_id": {
+      "$ref": "common.schema.json#/$defs/identifier",
+      "description": "可选：人类操作者标识。"
+    },
+    "workspace_path": {
+      "$ref": "common.schema.json#/$defs/workspace_path",
+      "description": "可选：任务工作区路径。"
+    },
+    "depth": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 8,
+      "description": "可选：委派深度。"
+    },
+    "task_status": {
+      "$ref": "common.schema.json#/$defs/agent_task_status",
+      "description": "可选：委派任务生命周期状态，与 state 保持统一映射。"
+    },
+    "agent_id": {
+      "$ref": "common.schema.json#/$defs/agent_id",
+      "description": "可选：调用或上报该事件的 Agent 标识，用于审计与卡片 [agent] 展示。"
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "metadata": {
+      "type": "object",
+      "properties": {
+        "codex_turn_id": { "$ref": "codex_thread_registration.schema.json#/properties/thread_id" }
+      },
+      "additionalProperties": true
+    },
+    "attachments": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "$ref": "common.schema.json#/$defs/attachment"
+      },
+      "description": "可选附带的本地图片或文件结果列表（需通过网关安全审计）。"
+    }
+  }
+}

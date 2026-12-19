@@ -1,0 +1,281 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-connector.dev/protocol/v1/ble_gatt_commands.schema.json",
+  "title": "Phase 2 BLE GATT 4 指令协议帧",
+  "description": "预留给 Phase 2 随身微硬件原型（nRF52840 / ESP32-S3）的 4 条标准化 BLE GATT 指令协议。",
+  "$defs": {
+    "set_status": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "command",
+        "direction",
+        "state",
+        "state_code",
+        "color_rgb",
+        "breath_mode",
+        "haptic_pattern",
+        "duration_ms"
+      ],
+      "properties": {
+        "protocol_version": {
+          "$ref": "common.schema.json#/$defs/protocol_version"
+        },
+        "command": {
+          "type": "string",
+          "const": "SET_STATUS"
+        },
+        "direction": {
+          "type": "string",
+          "const": "downlink"
+        },
+        "state": {
+          "$ref": "state_machine.schema.json#/$defs/agent_state"
+        },
+        "state_code": {
+          "$ref": "state_machine.schema.json#/$defs/state_code"
+        },
+        "color_rgb": {
+          "$ref": "common.schema.json#/$defs/rgb_color"
+        },
+        "breath_mode": {
+          "$ref": "common.schema.json#/$defs/breath_mode"
+        },
+        "haptic_pattern": {
+          "$ref": "common.schema.json#/$defs/haptic_pattern"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "timestamp": {
+          "$ref": "common.schema.json#/$defs/iso8601_timestamp"
+        },
+        "device_uptime_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "state": { "const": "Running" } },
+            "required": ["state"]
+          },
+          "then": {
+            "properties": { "state_code": { "const": 0 } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "state": { "const": "Done" } },
+            "required": ["state"]
+          },
+          "then": {
+            "properties": { "state_code": { "const": 1 } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "state": { "const": "NeedApproval" } },
+            "required": ["state"]
+          },
+          "then": {
+            "properties": { "state_code": { "const": 2 } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "state": { "const": "Error" } },
+            "required": ["state"]
+          },
+          "then": {
+            "properties": { "state_code": { "const": 3 } }
+          }
+        }
+      ]
+    },
+    "key_event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "command",
+        "direction",
+        "event",
+        "press_duration_ms",
+        "seq"
+      ],
+      "properties": {
+        "protocol_version": {
+          "$ref": "common.schema.json#/$defs/protocol_version"
+        },
+        "command": {
+          "type": "string",
+          "const": "KEY_EVENT"
+        },
+        "direction": {
+          "type": "string",
+          "const": "uplink"
+        },
+        "event": {
+          "type": "string",
+          "enum": ["tap", "double_tap", "long_press"]
+        },
+        "press_duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 60000
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "request_id": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "timestamp": {
+          "$ref": "common.schema.json#/$defs/iso8601_timestamp"
+        },
+        "device_uptime_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "audio_stream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "command",
+        "direction",
+        "stream_id",
+        "codec",
+        "sample_rate_hz",
+        "chunk_index",
+        "is_final",
+        "payload_b64"
+      ],
+      "properties": {
+        "protocol_version": {
+          "$ref": "common.schema.json#/$defs/protocol_version"
+        },
+        "command": {
+          "type": "string",
+          "const": "AUDIO_STREAM"
+        },
+        "direction": {
+          "type": "string",
+          "const": "uplink"
+        },
+        "stream_id": {
+          "$ref": "common.schema.json#/$defs/identifier"
+        },
+        "codec": {
+          "type": "string",
+          "enum": ["opus", "adpcm"]
+        },
+        "sample_rate_hz": {
+          "type": "integer",
+          "enum": [8000, 16000]
+        },
+        "chunk_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "is_final": {
+          "type": "boolean"
+        },
+        "payload_b64": {
+          "type": "string",
+          "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+        },
+        "timestamp": {
+          "$ref": "common.schema.json#/$defs/iso8601_timestamp"
+        },
+        "device_uptime_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "is_final": { "const": false } },
+            "required": ["is_final"]
+          },
+          "then": {
+            "properties": {
+              "payload_b64": { "minLength": 4 }
+            }
+          }
+        }
+      ]
+    },
+    "battery_info": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "command",
+        "direction",
+        "battery_percent",
+        "voltage_mv",
+        "charging"
+      ],
+      "properties": {
+        "protocol_version": {
+          "$ref": "common.schema.json#/$defs/protocol_version"
+        },
+        "command": {
+          "type": "string",
+          "const": "BATTERY_INFO"
+        },
+        "direction": {
+          "type": "string",
+          "const": "uplink"
+        },
+        "battery_percent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "voltage_mv": {
+          "type": "integer",
+          "minimum": 2500,
+          "maximum": 5000
+        },
+        "charging": {
+          "type": "boolean"
+        },
+        "rssi_dbm": {
+          "type": "integer",
+          "minimum": -128,
+          "maximum": 20
+        },
+        "firmware_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "timestamp": {
+          "$ref": "common.schema.json#/$defs/iso8601_timestamp"
+        },
+        "device_uptime_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/set_status" },
+    { "$ref": "#/$defs/key_event" },
+    { "$ref": "#/$defs/audio_stream" },
+    { "$ref": "#/$defs/battery_info" }
+  ]
+}

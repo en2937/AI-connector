@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-connector.dev/protocol/v1/codex_thread_registration.schema.json",
+  "title": "Codex 桌面线程登记请求",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["thread_id", "workspace_path", "operator_id"],
+  "properties": {
+    "thread_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "workspace_path": { "$ref": "common.schema.json#/$defs/workspace_path" },
+    "operator_id": { "$ref": "common.schema.json#/$defs/identifier" }
+  }
+}

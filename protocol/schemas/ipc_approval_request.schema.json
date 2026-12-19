@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-connector.dev/protocol/v1/ipc_approval_request.schema.json",
+  "title": "本地 IPC 审批请求帧",
+  "description": "由 Hook、MCP Server 或科研探针经本地 IPC 发送至 Core Gateway 的审批请求帧。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol_version",
+    "frame_type",
+    "request_id",
+    "session_id",
+    "source",
+    "timestamp",
+    "tool_name",
+    "tool_input",
+    "plan_hash",
+    "risk_level",
+    "timeout_seconds",
+    "fail_closed"
+  ],
+  "properties": {
+    "protocol_version": {
+      "$ref": "common.schema.json#/$defs/protocol_version"
+    },
+    "frame_type": {
+      "type": "string",
+      "const": "approval_request"
+    },
+    "request_id": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
+    "session_id": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
+    "source": {
+      "$ref": "common.schema.json#/$defs/source_kind"
+    },
+    "timestamp": {
+      "$ref": "common.schema.json#/$defs/iso8601_timestamp"
+    },
+    "tool_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "tool_input": {
+      "type": "object"
+    },
+    "plan_hash": {
+      "$ref": "common.schema.json#/$defs/plan_hash"
+    },
+    "risk_level": {
+      "$ref": "common.schema.json#/$defs/risk_level"
+    },
+    "timeout_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400
+    },
+    "fail_closed": {
+      "type": "boolean",
+      "const": true,
+      "description": "安全底线锁定为 true：超时或链路异常时一律拒绝放行。"
+    },
+    "voice_brief": {
+      "$ref": "common.schema.json#/$defs/voice_brief"
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "cwd": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "host": {
+          "type": "string",
+          "maxLength": 255
+        },
+        "job_id": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "command_preview": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "options": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "attachments": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "$ref": "common.schema.json#/$defs/attachment"
+          }
+        },
+        "allowed_roots": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        },
+        "task_id": {
+          "$ref": "common.schema.json#/$defs/task_id",
+          "description": "多 Agent 任务关联：当前审批所属的委派任务 ID。"
+        },
+        "parent_task_id": {
+          "oneOf": [
+            {
+              "$ref": "common.schema.json#/$defs/task_id"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "多 Agent 任务关联：父任务 ID（根任务为 null）。"
+        },
+        "root_task_id": {
+          "$ref": "common.schema.json#/$defs/task_id",
+          "description": "多 Agent 任务关联：委派树根任务 ID。"
+        },
+        "from_agent": {
+          "$ref": "common.schema.json#/$defs/agent_id",
+          "description": "多 Agent 任务关联：发起委派的 Agent。"
+        },
+        "to_agent": {
+          "$ref": "common.schema.json#/$defs/agent_id",
+          "description": "多 Agent 任务关联：执行任务的 Agent。"
+        },
+        "operator_id": {
+          "$ref": "common.schema.json#/$defs/identifier",
+          "description": "多 Agent 任务关联：人类操作者标识。"
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8,
+          "description": "多 Agent 任务关联：委派深度。"
+        },
+        "agent_id": {
+          "$ref": "common.schema.json#/$defs/agent_id",
+          "description": "多 Agent 任务关联：触发审批请求的 Agent 标识（仅用于审计与卡片来源展示，不代表人类审批权限）。"
+        }
+      }
+    }
+  }
+}

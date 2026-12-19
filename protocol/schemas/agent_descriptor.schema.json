@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-connector.dev/protocol/v1/agent_descriptor.schema.json",
+  "title": "多 Agent 注册描述符（AgentDescriptor）",
+  "description": "Core Gateway 多 Agent 注册中心内单个 Agent 的声明式描述符，由本地 config.toml 的 [[agents]] 配置投影而来。本阶段仅冻结契约与校验规则，不实现运行时注册与路由。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol_version",
+    "agent_id",
+    "display_name",
+    "enabled",
+    "capabilities",
+    "workspace_roots",
+    "allowed_delegators"
+  ],
+  "properties": {
+    "protocol_version": {
+      "$ref": "common.schema.json#/$defs/protocol_version"
+    },
+    "agent_id": {
+      "$ref": "common.schema.json#/$defs/agent_id"
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "description": "面向飞书卡片和日志的显示名。"
+    },
+    "enabled": {
+      "type": "boolean",
+      "description": "是否启用该 Agent；禁用后网关必须拒绝向它派发任何任务。"
+    },
+    "capabilities": {
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "common.schema.json#/$defs/agent_capability"
+      },
+      "description": "Agent 声明的能力标签，用于能力匹配与审计。"
+    },
+    "workspace_roots": {
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "common.schema.json#/$defs/workspace_path"
+      },
+      "description": "该 Agent 允许操作的本地工作区根目录白名单（Fail-Closed：未列入的路径一律拒绝）。"
+    },
+    "allowed_delegators": {
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "common.schema.json#/$defs/agent_id"
+      },
+      "description": "允许向本 Agent 委派任务的来源 Agent 白名单；为空表示禁止任何 Agent 间委派。"
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 300
+    },
+    "remote_launch": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "可选的 per-agent 远程启动声明；只保存启动方式与参数，严禁保存任何密钥、Token 或密码。",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "launcher": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "antigravity_desktop",
+            "agy",
+            "claude_code",
+            "deepseek_harness",
+            "codex_app_server"
+          ]
+        },
+        "binary": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "args": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "maxLength": 500
+          }
+        },
+        "default_mode": {
+          "type": "string",
+          "enum": ["default", "plan", "accept-edits", "auto"]
+        },
+        "task_timeout_seconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 86400
+        },
+        "max_concurrent_tasks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        }
+      }
+    },
+    "created_at": {
+      "$ref": "common.schema.json#/$defs/iso8601_timestamp"
+    },
+    "updated_at": {
+      "$ref": "common.schema.json#/$defs/iso8601_timestamp"
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  }
+}

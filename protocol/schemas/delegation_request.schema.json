@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-connector.dev/protocol/v1/delegation_request.schema.json",
+  "title": "Agent 间委派请求 / 任务信封（DelegationRequest / TaskEnvelope）",
+  "description": "Agent 通过 Core Gateway 本地 IPC / MCP 请求向另一个 Agent 委派任务时提交的任务信封。Agent 之间不得直接互相调用，也不得通过飞书机器人互相 @；所有任务编号、父子关系、深度与白名单校验均由网关统一裁定。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol_version",
+    "task_id",
+    "parent_task_id",
+    "root_task_id",
+    "from_agent",
+    "to_agent",
+    "operator_id",
+    "workspace_path",
+    "depth",
+    "instruction",
+    "timeout_seconds",
+    "created_at"
+  ],
+  "properties": {
+    "protocol_version": {
+      "$ref": "common.schema.json#/$defs/protocol_version"
+    },
+    "task_id": {
+      "$ref": "common.schema.json#/$defs/task_id"
+    },
+    "parent_task_id": {
+      "oneOf": [
+        {
+          "$ref": "common.schema.json#/$defs/task_id"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "父任务 ID；根任务必须为 null，子任务必须指向已存在的父任务。"
+    },
+    "root_task_id": {
+      "$ref": "common.schema.json#/$defs/task_id",
+      "description": "整棵委派树的根任务 ID；根任务必须等于 task_id，子任务必须继承父任务的 root_task_id。"
+    },
+    "from_agent": {
+      "$ref": "common.schema.json#/$defs/agent_id"
+    },
+    "to_agent": {
+      "$ref": "common.schema.json#/$defs/agent_id",
+      "description": "目标 Agent；不得与 from_agent 相同，且必须已注册并处于启用状态。"
+    },
+    "operator_id": {
+      "$ref": "common.schema.json#/$defs/identifier",
+      "description": "人类操作者标识（如飞书 open_id）；委派链必须从根任务继承，严禁匿名或由 Agent 伪造。"
+    },
+    "workspace_path": {
+      "$ref": "common.schema.json#/$defs/workspace_path",
+      "description": "任务执行工作区路径，必须位于目标 Agent 的 workspace_roots 白名单内。"
+    },
+    "depth": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 8,
+      "description": "委派深度：根任务为 0，每向下一层委派 +1；运行时不得超过 delegation.max_depth。"
+    },
+    "instruction": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "description": "面向目标 Agent 的任务指令正文；不得包含明文密钥或 Token。"
+    },
+    "timeout_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400,
+      "description": "任务超时窗口（秒）；超时后由网关按 Fail-Closed 终止。"
+    },
+    "created_at": {
+      "$ref": "common.schema.json#/$defs/iso8601_timestamp"
+    },
+    "required_capabilities": {
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "common.schema.json#/$defs/agent_capability"
+      },
+      "description": "任务要求目标 Agent 具备的能力标签。"
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "任务附加上下文（如计划摘要、附件引用）；后续审批请求可经 approval_request.context 关联 task_id。"
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "session_id": {
+      "$ref": "common.schema.json#/$defs/identifier",
+      "description": "可选：任务所属会话 ID；子任务继承父任务会话。"
+    },
+    "client_request_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "可选：客户端幂等键，同一 from_agent 下重复提交返回既有任务。"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "depth": {
+            "const": 0
+          }
+        },
+        "required": ["depth"]
+      },
+      "then": {
+        "properties": {
+          "parent_task_id": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "depth": {
+            "minimum": 1
+          }
+        },
+        "required": ["depth"]
+      },
+      "then": {
+        "properties": {
+          "parent_task_id": {
+            "$ref": "common.schema.json#/$defs/task_id"
+          }
+        }
+      }
+    }
+  ]
+}

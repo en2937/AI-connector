@@ -1,0 +1,344 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-connector.dev/protocol/v1/agent_task_event.schema.json",
+  "title": "Agent 任务事件（AgentTaskEvent）",
+  "description": "任务总线上追加写入的生命周期事件。事件复用统一 4 态状态机、severity 与 <=40 字 voice_brief，可直接投影为既有 event_notification 并渲染到飞书四色卡片。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol_version",
+    "event_id",
+    "event_type",
+    "task_id",
+    "parent_task_id",
+    "root_task_id",
+    "from_agent",
+    "to_agent",
+    "operator_id",
+    "workspace_path",
+    "status",
+    "state",
+    "depth",
+    "timestamp",
+    "source"
+  ],
+  "properties": {
+    "protocol_version": {
+      "$ref": "common.schema.json#/$defs/protocol_version"
+    },
+    "event_id": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
+    "event_type": {
+      "type": "string",
+      "enum": [
+        "task_created",
+        "task_started",
+        "task_progress",
+        "task_waiting_approval",
+        "task_completed",
+        "task_failed",
+        "task_cancelled",
+        "task_timeout"
+      ],
+      "description": "任务生命周期事件类型。"
+    },
+    "task_id": {
+      "$ref": "common.schema.json#/$defs/task_id"
+    },
+    "parent_task_id": {
+      "oneOf": [
+        {
+          "$ref": "common.schema.json#/$defs/task_id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "root_task_id": {
+      "$ref": "common.schema.json#/$defs/task_id"
+    },
+    "from_agent": {
+      "$ref": "common.schema.json#/$defs/agent_id"
+    },
+    "to_agent": {
+      "$ref": "common.schema.json#/$defs/agent_id"
+    },
+    "operator_id": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
+    "workspace_path": {
+      "$ref": "common.schema.json#/$defs/workspace_path"
+    },
+    "status": {
+      "$ref": "common.schema.json#/$defs/agent_task_status"
+    },
+    "state": {
+      "$ref": "state_machine.schema.json#/$defs/agent_state"
+    },
+    "depth": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 8
+    },
+    "timestamp": {
+      "$ref": "common.schema.json#/$defs/iso8601_timestamp"
+    },
+    "source": {
+      "$ref": "common.schema.json#/$defs/source_kind",
+      "description": "事件来源组件；由任务总线产生时固定使用 agent_delegation。"
+    },
+    "agent_id": {
+      "$ref": "common.schema.json#/$defs/agent_id",
+      "description": "可选：上报或产生该事件的 Agent（审计字段）；网关超时扫描产生的事件使用 gateway。"
+    },
+    "session_id": {
+      "$ref": "common.schema.json#/$defs/identifier",
+      "description": "可选：任务所属会话 ID，便于事件卡片复用既有会话路由。"
+    },
+    "severity": {
+      "type": "string",
+      "enum": ["info", "warning", "error", "critical"]
+    },
+    "voice_brief": {
+      "$ref": "common.schema.json#/$defs/voice_brief"
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 500
+    },
+    "error": {
+      "$ref": "common.schema.json#/$defs/task_error"
+    },
+    "approval_request_id": {
+      "$ref": "common.schema.json#/$defs/identifier",
+      "description": "需要人工审批时关联的既有审批请求 ID；L3 只能由人类审批，Agent 不得写入审批决策。"
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "depth": {
+            "const": 0
+          }
+        },
+        "required": ["depth"]
+      },
+      "then": {
+        "properties": {
+          "parent_task_id": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "depth": {
+            "minimum": 1
+          }
+        },
+        "required": ["depth"]
+      },
+      "then": {
+        "properties": {
+          "parent_task_id": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "enum": ["queued", "running"]
+          }
+        },
+        "required": ["status"]
+      },
+      "then": {
+        "properties": {
+          "state": {
+            "const": "Running"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "waiting_approval"
+          }
+        },
+        "required": ["status"]
+      },
+      "then": {
+        "properties": {
+          "state": {
+            "const": "NeedApproval"
+          }
+        },
+        "required": ["approval_request_id"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "completed"
+          }
+        },
+        "required": ["status"]
+      },
+      "then": {
+        "properties": {
+          "state": {
+            "const": "Done"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "enum": ["failed", "cancelled", "timeout"]
+          }
+        },
+        "required": ["status"]
+      },
+      "then": {
+        "properties": {
+          "state": {
+            "const": "Error"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "enum": ["failed", "timeout"]
+          }
+        },
+        "required": ["status"]
+      },
+      "then": {
+        "required": ["error"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "task_waiting_approval"
+          }
+        },
+        "required": ["event_type"]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "const": "waiting_approval"
+          },
+          "state": {
+            "const": "NeedApproval"
+          }
+        },
+        "required": ["approval_request_id"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "task_completed"
+          }
+        },
+        "required": ["event_type"]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "const": "completed"
+          },
+          "state": {
+            "const": "Done"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "task_failed"
+          }
+        },
+        "required": ["event_type"]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "const": "failed"
+          },
+          "state": {
+            "const": "Error"
+          }
+        },
+        "required": ["error"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "task_cancelled"
+          }
+        },
+        "required": ["event_type"]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "const": "cancelled"
+          },
+          "state": {
+            "const": "Error"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "task_timeout"
+          }
+        },
+        "required": ["event_type"]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "const": "timeout"
+          },
+          "state": {
+            "const": "Error"
+          }
+        },
+        "required": ["error"]
+      }
+    }
+  ]
+}

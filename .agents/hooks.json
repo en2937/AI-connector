@@ -1,0 +1,24 @@
+{
+  "ai-connector": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --no-sync --quiet ai-conn-hook --event PreToolUse --timeout 300",
+            "timeout": 315
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "uv run --no-sync --quiet ai-conn-hook --event Stop --timeout 10",
+        "timeout": 15
+      }
+    ]
+  }
+}

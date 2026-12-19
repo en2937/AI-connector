@@ -1,0 +1,39 @@
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ai-conn-claude-hook --event PermissionRequest --timeout 300",
+            "timeout": 315
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ai-conn-claude-hook --event Notification --timeout 2",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ai-conn-claude-hook --event Stop --timeout 2",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

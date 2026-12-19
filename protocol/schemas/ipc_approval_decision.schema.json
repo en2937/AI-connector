@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-connector.dev/protocol/v1/ipc_approval_decision.schema.json",
+  "title": "本地 IPC 审批决策响应帧",
+  "description": "由 Core Gateway 返回给 Hook / MCP / 探针的结构化审批决策响应，强制校验 Fail-Closed 不变量。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol_version",
+    "frame_type",
+    "request_id",
+    "session_id",
+    "plan_hash",
+    "behavior",
+    "reason_code",
+    "decided_by",
+    "timestamp",
+    "fail_closed_triggered"
+  ],
+  "properties": {
+    "protocol_version": {
+      "$ref": "common.schema.json#/$defs/protocol_version"
+    },
+    "frame_type": {
+      "type": "string",
+      "const": "approval_decision"
+    },
+    "request_id": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
+    "session_id": {
+      "$ref": "common.schema.json#/$defs/identifier"
+    },
+    "plan_hash": {
+      "$ref": "common.schema.json#/$defs/plan_hash"
+    },
+    "behavior": {
+      "$ref": "common.schema.json#/$defs/decision_behavior"
+    },
+    "reason_code": {
+      "$ref": "common.schema.json#/$defs/decision_reason_code"
+    },
+    "decided_by": {
+      "type": "string",
+      "enum": [
+        "policy_engine",
+        "human_mobile",
+        "human_hardware",
+        "human_cli",
+        "timeout_guard",
+        "fail_closed_guard"
+      ]
+    },
+    "timestamp": {
+      "$ref": "common.schema.json#/$defs/iso8601_timestamp"
+    },
+    "fail_closed_triggered": {
+      "type": "boolean"
+    },
+    "instruction": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "用户口头或文字附加修正指令，可用于 deny 时指导 Agent 调整参数。"
+    },
+    "selected_option": {
+      "type": "string",
+      "maxLength": 200
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "fail_closed_triggered": { "const": true } },
+        "required": ["fail_closed_triggered"]
+      },
+      "then": {
+        "properties": { "behavior": { "const": "deny" } }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "reason_code": {
+            "enum": [
+              "human_denied",
+              "timeout_fail_closed",
+              "relay_disconnected_fail_closed",
+              "plan_hash_mismatch_fail_closed",
+              "policy_denied",
+              "gateway_error_fail_closed"
+            ]
+          }
+        },
+        "required": ["reason_code"]
+      },
+      "then": {
+        "properties": { "behavior": { "const": "deny" } }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "reason_code": {
+            "enum": ["auto_l1", "auto_l2", "human_approved"]
+          }
+        },
+        "required": ["reason_code"]
+      },
+      "then": {
+        "properties": {
+          "behavior": { "const": "allow" },
+          "fail_closed_triggered": { "const": false }
+        }
+      }
+    }
+  ]
+}

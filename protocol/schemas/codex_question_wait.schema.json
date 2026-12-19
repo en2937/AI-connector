@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-connector.dev/protocol/v1/codex_question_wait.schema.json",
+  "title": "Codex 桌面当前轮次等待飞书选项",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["thread_id", "workspace_path", "question"],
+  "properties": {
+    "thread_id": { "$ref": "codex_thread_registration.schema.json#/properties/thread_id" },
+    "workspace_path": { "$ref": "common.schema.json#/$defs/workspace_path" },
+    "question": { "type": "string", "minLength": 1, "maxLength": 350, "pattern": "\\S" }
+  }
+}

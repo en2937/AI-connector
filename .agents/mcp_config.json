@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "ai-connector": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--no-sync",
+        "--quiet",
+        "ai-conn-mcp"
+      ],
+      "env": {
+        "PYTHONUTF8": "1",
+        "AI_CONNECTOR_AGENT_ID": "antigravity"
+      }
+    }
+  }
+}

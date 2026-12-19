@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-connector.dev/protocol/v1/codex_turn_hint.schema.json",
+  "title": "Codex 桌面轮次终态提示",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["thread_id", "turn_id", "workspace_path"],
+  "properties": {
+    "thread_id": { "$ref": "codex_thread_registration.schema.json#/properties/thread_id" },
+    "turn_id": { "$ref": "codex_thread_registration.schema.json#/properties/thread_id" },
+    "workspace_path": { "$ref": "common.schema.json#/$defs/workspace_path" }
+  }
+}

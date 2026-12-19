@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-connector.dev/protocol/v1/ipc_frame.schema.json",
+  "title": "本地 IPC 联合消息帧",
+  "description": "覆盖审批请求、审批决策响应与事件通知三类标准跨进程通信帧。",
+  "oneOf": [
+    {
+      "$ref": "ipc_approval_request.schema.json"
+    },
+    {
+      "$ref": "ipc_approval_decision.schema.json"
+    },
+    {
+      "$ref": "ipc_event_notification.schema.json"
+    }
+  ]
+}
