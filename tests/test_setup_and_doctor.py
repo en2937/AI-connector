@@ -738,3 +738,134 @@ def test_setup_install_and_doctor_for_deepseek_harness(tmp_path: Path, capsys) -
     assert rc_uninstall == 0
     capsys.readouterr()
     assert patch_file.read_text(encoding="utf-8").strip() == "[]"
+
+
+def test_setup_antigravity_defaults_to_global_hooks_and_avoids_bare_venv_binary(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """ai-conn setup --target antigravity 默认写入全局 hooks/mcp/rules，且不把仓库 .venv 误写成裸命令。"""
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    ws = tmp_path / "some_workspace"
+    ws.mkdir()
+    cfg_path = tmp_path / "cfg" / "config.toml"
+
+    fake_repo = tmp_path / "repo"
+    scripts_dir = fake_repo / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+    scripts_dir.mkdir(parents=True)
+    hook_script = fake_repo / "src" / "ai_connector" / "antigravity" / "antigravity_hook.py"
+    hook_script.parent.mkdir(parents=True)
+    hook_script.write_text("# stub\n", encoding="utf-8")
+    (fake_repo / "pyproject.toml").write_text("[project]\nname='ai-connector'\n", encoding="utf-8")
+    venv_py = scripts_dir / ("python.exe" if os.name == "nt" else "python")
+    venv_py.write_text("", encoding="utf-8")
+    venv_hook = scripts_dir / ("ai-conn-hook.exe" if os.name == "nt" else "ai-conn-hook")
+    venv_hook.write_text("", encoding="utf-8")
+    venv_mcp = scripts_dir / ("ai-conn-mcp.exe" if os.name == "nt" else "ai-conn-mcp")
+    venv_mcp.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.chdir(ws)
+    monkeypatch.setattr(
+        "ai_connector.setup_doctor.detect_repo_dir",
+        lambda _explicit=None: fake_repo,
+    )
+    # 模拟处于仓库 .venv 中：shutil.which 命中 .venv 下入口
+    monkeypatch.setattr(
+        "shutil.which",
+        lambda name: str(venv_hook) if name == "ai-conn-hook" else (str(venv_mcp) if name == "ai-conn-mcp" else None),
+    )
+
+    rc = main(
+        [
+            "setup",
+            "--config",
+            str(cfg_path),
+            "--target",
+            "antigravity",
+            "--channel",
+            "mock",
+            "--write",
+            "--non-interactive",
+            "--no-antigravity-sidecars",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+
+    global_hooks = fake_home / ".gemini" / "config" / "hooks.json"
+    global_mcp = fake_home / ".gemini" / "config" / "mcp_config.json"
+    summary_rule = fake_home / ".gemini" / "config" / "rules" / "feishu-summary.md"
+    delegation_rule = fake_home / ".gemini" / "config" / "rules" / "agent-delegation.md"
+    assert global_hooks.is_file()
+    assert global_mcp.is_file()
+    assert summary_rule.is_file()
+    assert "trigger: always_on" in summary_rule.read_text(encoding="utf-8")
+    assert delegation_rule.is_file()
+    assert not (ws / ".agents" / "hooks.json").exists()
+
+    hooks_data = json.loads(global_hooks.read_text(encoding="utf-8"))
+    pre = hooks_data["ai-connector"]["PreToolUse"][0]
+    assert pre["matcher"] == ANTIGRAVITY_PERMISSION_PROMPT_MATCHER
+    pre_cmd = pre["hooks"][0]["command"]
+    stop_cmd = hooks_data["ai-connector"]["Stop"][0]["command"]
+    assert str(venv_py) in pre_cmd
+    assert str(hook_script) in pre_cmd
+    assert "--permission-prompt-mode" in pre_cmd
+    assert "--skip-if-workspace-hook" in pre_cmd
+    assert "--skip-if-workspace-hook" in stop_cmd
+
+    mcp_data = json.loads(global_mcp.read_text(encoding="utf-8"))
+    ai_mcp = mcp_data["mcpServers"]["ai-connector"]
+    assert ai_mcp["command"] == str(venv_mcp)
+    assert ai_mcp["env"]["AI_CONNECTOR_AGENT_ID"] == "antigravity"
+
+    # doctor 在不显式传 --antigravity-hooks 时应自动检出全局 hooks.json 与 mcp_config.json
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        unused_port = sock.getsockname()[1]
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8").replace("tcp_port = 19780", f"tcp_port = {unused_port}", 1),
+        encoding="utf-8",
+    )
+    rc_doc = main(
+        [
+            "doctor",
+            "--config",
+            str(cfg_path),
+            "--claude-settings",
+            str(tmp_path / "no_claude.json"),
+            "--antigravity-sidecars-dir",
+            str(tmp_path / "no_sidecars"),
+            "--dsh-home",
+            str(tmp_path / "no_dsh"),
+            "--dsh-assets-dir",
+            str(tmp_path / "no_dsh_assets"),
+            "--json",
+        ]
+    )
+    assert rc_doc == 0
+    doc = json.loads(capsys.readouterr().out)
+    hooks_check = {c["name"]: c for c in doc["checks"]}["hooks_and_mcp"]
+    assert hooks_check["status"] == "PASS"
+    assert str(global_hooks) in hooks_check["summary"]
+    assert str(global_mcp) in hooks_check["summary"]
+
+    # 已存在的自定义 feishu-summary.md 必须原样保留
+    summary_rule.write_text("CUSTOM_RULE", encoding="utf-8")
+    assert main(
+        [
+            "setup",
+            "--config",
+            str(cfg_path),
+            "--target",
+            "antigravity",
+            "--channel",
+            "mock",
+            "--write",
+            "--non-interactive",
+            "--no-antigravity-sidecars",
+        ]
+    ) == 0
+    capsys.readouterr()
+    assert summary_rule.read_text(encoding="utf-8") == "CUSTOM_RULE"

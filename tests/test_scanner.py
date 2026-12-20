@@ -382,7 +382,17 @@ def test_setup_auto_targets_installs_antigravity_sidecars_in_fake_home(
     assert rc == 0
     out = capsys.readouterr().out
     assert "antigravity" in out
-    assert (ws / ".agents" / "hooks.json").is_file()
+    global_hooks = fake_home / ".gemini" / "config" / "hooks.json"
+    assert global_hooks.is_file()
+    assert not (ws / ".agents" / "hooks.json").exists()
+    hooks_data = json.loads(global_hooks.read_text(encoding="utf-8"))
+    pre_cmd = hooks_data["ai-connector"]["PreToolUse"][0]["hooks"][0]["command"]
+    stop_cmd = hooks_data["ai-connector"]["Stop"][0]["command"]
+    assert "--permission-prompt-mode" in pre_cmd
+    assert "--skip-if-workspace-hook" in pre_cmd
+    assert "--skip-if-workspace-hook" in stop_cmd
+    assert (fake_home / ".gemini" / "config" / "mcp_config.json").is_file()
+    assert (fake_home / ".gemini" / "config" / "rules" / "feishu-summary.md").is_file()
     assert (fake_home / ".gemini" / "config" / "sidecars" / "ai-connector-gateway" / "sidecar.json").is_file()
     assert (fake_home / ".gemini" / "config" / "sidecars" / "ai-connector-bridge" / "sidecar.json").is_file()
 

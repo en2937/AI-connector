@@ -104,7 +104,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--antigravity-hooks",
         type=Path,
         default=None,
-        help="指定 Antigravity hooks.json 路径（默认 ./.agents/hooks.json）",
+        help="指定 Antigravity hooks.json 路径（默认全局 ~/.gemini/config/hooks.json，含权限审查与工作区自动避让）",
     )
     setup_parser.add_argument(
         "--antigravity-sidecars-dir",
@@ -191,7 +191,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--antigravity-hooks",
         type=Path,
         default=None,
-        help="指定要检查的 Antigravity hooks.json 路径",
+        help="指定要检查的 Antigravity hooks.json 路径（默认优先检查全局 ~/.gemini/config/hooks.json，兼容工作区 ./.agents/hooks.json）",
     )
     doctor_parser.add_argument(
         "--antigravity-sidecars-dir",

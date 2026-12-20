@@ -1160,12 +1160,124 @@ def _handle_permission_prompt_pre_tool_use(
     return {"decision": "allow"}
 
 
+_WORKSPACE_AGENT_DIRS = (".agents", ".agent", "_agents", "_agent")
+_MAX_HOOK_ANCESTOR_DEPTH = 8
+
+
+def _iter_workspace_hook_files(stdin_data: dict[str, Any]) -> list[Path]:
+    """收集当前会话工作区向上至仓库根的 hooks.json（严格排除全局 ~/.gemini/config）。"""
+    global_cfg_dir = (Path.home() / ".gemini" / "config").resolve()
+    seeds: list[Path] = []
+    raw_ws = stdin_data.get("workspacePaths")
+    if isinstance(raw_ws, list):
+        for item in raw_ws:
+            if isinstance(item, str) and item.strip():
+                try:
+                    seeds.append(Path(item.strip()).expanduser().resolve())
+                except OSError:
+                    continue
+    cwd_raw = stdin_data.get("cwd")
+    if isinstance(cwd_raw, str) and cwd_raw.strip():
+        try:
+            seeds.append(Path(cwd_raw.strip()).expanduser().resolve())
+        except OSError:
+            pass
+
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for seed in seeds:
+        cur = seed if seed.is_dir() else seed.parent
+        for _ in range(_MAX_HOOK_ANCESTOR_DEPTH):
+            try:
+                cur_resolved = cur.resolve()
+            except OSError:
+                break
+            if cur_resolved == global_cfg_dir:
+                break
+            for dir_name in _WORKSPACE_AGENT_DIRS:
+                cand = cur_resolved / dir_name / "hooks.json"
+                if cand.is_file():
+                    try:
+                        cand_resolved = cand.resolve()
+                    except OSError:
+                        cand_resolved = cand
+                    if cand_resolved not in seen and cand_resolved.parent != global_cfg_dir:
+                        seen.add(cand_resolved)
+                        found.append(cand_resolved)
+            # 到达仓库根或文件系统根目录即停止向上回溯，与 Antigravity 发现规则一致
+            if (cur_resolved / ".git").exists() or cur_resolved.parent == cur_resolved:
+                break
+            cur = cur_resolved.parent
+    return found
+
+
+def _matcher_covers_tool(matcher: Any, tool_name: str) -> bool:
+    """判断 Antigravity hooks.json 中的 matcher 是否匹配指定工具名。"""
+    if not tool_name:
+        return False
+    if matcher is None:
+        return True
+    if not isinstance(matcher, str):
+        return False
+    pat = matcher.strip()
+    if not pat or pat == "*":
+        return True
+    try:
+        return re.search(pat, tool_name) is not None
+    except re.error:
+        return False
+
+
+def _workspace_hook_covers_event(
+    stdin_data: dict[str, Any],
+    *,
+    event_name: str,
+    tool_name: str = "",
+) -> bool:
+    """判断工作区 hooks.json 是否已启用 ai-connector 并覆盖当前事件/工具。"""
+    for hook_file in _iter_workspace_hook_files(stdin_data):
+        try:
+            data = json.loads(hook_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        section = data.get("ai-connector")
+        if not isinstance(section, dict) or section.get("enabled") is False:
+            continue
+        if event_name == "Stop":
+            handlers = section.get("Stop")
+            if isinstance(handlers, list) and any(
+                isinstance(h, dict) and isinstance(h.get("command"), str) and h["command"].strip()
+                for h in handlers
+            ):
+                return True
+        elif event_name == "PreToolUse":
+            groups = section.get("PreToolUse")
+            if not isinstance(groups, list):
+                continue
+            for group in groups:
+                if not isinstance(group, dict):
+                    continue
+                hooks_list = group.get("hooks")
+                has_valid_cmd = isinstance(hooks_list, list) and any(
+                    isinstance(h, dict)
+                    and isinstance(h.get("command"), str)
+                    and h["command"].strip()
+                    for h in hooks_list
+                )
+                if has_valid_cmd and _matcher_covers_tool(group.get("matcher"), tool_name):
+                    return True
+    return False
+
+
 def _handle_pre_tool_use(
     stdin_data: dict[str, Any],
     *,
     config_path: Path | None,
     timeout_override: float | None,
     permission_prompt_mode: bool = False,
+    skip_if_workspace_hook: bool = False,
 ) -> dict[str, Any]:
     """处理 PreToolUse：ask_question 与 permission-prompt-mode 转发飞书，其余严守 Fail-Closed。"""
     tool_call = stdin_data.get("toolCall")
@@ -1189,6 +1301,12 @@ def _handle_pre_tool_use(
     raw_args = tool_call.get("args")
     tool_input = raw_args if isinstance(raw_args, dict) else {}
     clean_tool = tool_name.strip()
+
+    # 全局 Hook 自动避让工作区已启用并覆盖同一工具的 ai-connector Hook，防止重复触发
+    if skip_if_workspace_hook and _workspace_hook_covers_event(
+        stdin_data, event_name="PreToolUse", tool_name=clean_tool
+    ):
+        return {"decision": "allow"}
 
     if clean_tool == "ask_question":
         return _handle_ask_question_pre_tool_use(
@@ -1442,10 +1560,17 @@ def _handle_stop(
     config_path: Path | None,
     timeout_override: float | None,
     wait_followup: bool = False,
+    skip_if_workspace_hook: bool = False,
 ) -> dict[str, Any]:
     """处理 Stop：优先提取任务摘要直发飞书，并在 wait_followup 模式下阻塞等待后续指令。"""
     # 由网关远程拉起的 agy 子进程统一由网关采集结果并推送完成卡片，此处跳过重复推卡与阻塞
     if os.environ.get("AI_CONNECTOR_REMOTE_LAUNCHED", "").strip() == "1":
+        return {"decision": "stop"}
+
+    # 全局 Hook 避让已启用本地 Stop Hook 的工作区，避免同一回合推送两张完成卡片
+    if skip_if_workspace_hook and _workspace_hook_covers_event(
+        stdin_data, event_name="Stop"
+    ):
         return {"decision": "stop"}
 
     term_reason = str(stdin_data.get("terminationReason") or "NO_TOOL_CALL").strip()
@@ -1690,6 +1815,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="PreToolUse 仅拦截会触发 Antigravity 权限弹窗的工具调用并转发飞书，其余自动放行",
     )
+    parser.add_argument(
+        "--skip-if-workspace-hook",
+        action="store_true",
+        help="供全局 ~/.gemini/config/hooks.json 使用：工作区已启用 ai-connector 覆盖同事件/工具时自动避让防重",
+    )
     return parser
 
 
@@ -1733,6 +1863,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config_path=args.config,
                 timeout_override=args.timeout,
                 permission_prompt_mode=permission_prompt_mode,
+                skip_if_workspace_hook=bool(args.skip_if_workspace_hook),
             )
         except Exception as exc:
             _log_stderr(f"[ai-conn-hook] PreToolUse 触发 Fail-Closed: {exc}")
@@ -1766,6 +1897,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config_path=args.config,
                 timeout_override=args.timeout,
                 wait_followup=bool(args.wait_followup),
+                skip_if_workspace_hook=bool(args.skip_if_workspace_hook),
             )
         )
         return 0

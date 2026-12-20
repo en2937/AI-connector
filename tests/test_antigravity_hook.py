@@ -1587,3 +1587,199 @@ def test_stop_hook_ignores_subagent_and_pending_tool_call(
             reason_code="human_approved",
             decided_by="human_mobile",
         )
+
+
+def test_global_hook_skip_if_workspace_hook_and_gateway_dedupe(
+    tmp_config_path: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """验证 --skip-if-workspace-hook 避让工作区重复事件但保留权限审查，且网关对短窗重复终态事件幂等去重。"""
+    import importlib.util
+
+    hook_script = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "ai_connector"
+        / "antigravity"
+        / "antigravity_hook.py"
+    )
+    spec = importlib.util.spec_from_file_location("_ag_hook_skip_test", hook_script)
+    assert spec is not None and spec.loader is not None
+    hook_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook_mod)
+
+    # 构造模拟全局目录 ~/.gemini/config 与带本地模板 hooks.json 的工作区
+    fake_home = tmp_path / "home"
+    global_cfg_dir = fake_home / ".gemini" / "config"
+    global_cfg_dir.mkdir(parents=True)
+    (global_cfg_dir / "hooks.json").write_text(
+        json.dumps(
+            {
+                "ai-connector": {
+                    "enabled": True,
+                    "PreToolUse": [
+                        {
+                            "matcher": "*",
+                            "hooks": [{"type": "command", "command": "echo global"}],
+                        }
+                    ],
+                    "Stop": [{"type": "command", "command": "echo global"}],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    ws = tmp_path / "ws_with_hook"
+    (ws / ".git").mkdir(parents=True)
+    (ws / ".agents").mkdir(parents=True)
+    ws_hooks_path = ws / ".agents" / "hooks.json"
+    ws_hooks_path.write_text(
+        json.dumps(
+            {
+                "ai-connector": {
+                    "enabled": True,
+                    "PreToolUse": [
+                        {
+                            "matcher": "ask_question",
+                            "hooks": [{"type": "command", "command": "echo ws-ask"}],
+                        }
+                    ],
+                    "Stop": [{"type": "command", "command": "echo ws-stop"}],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. 工作区已覆盖 Stop 与 ask_question -> 全局 Hook 直接避让；未覆盖的 run_command -> 不避让
+    assert hook_mod._workspace_hook_covers_event(
+        {"workspacePaths": [str(ws)], "cwd": str(ws)},
+        event_name="Stop",
+    )
+    assert hook_mod._workspace_hook_covers_event(
+        {"workspacePaths": [str(ws)], "cwd": str(ws)},
+        event_name="PreToolUse",
+        tool_name="ask_question",
+    )
+    assert not hook_mod._workspace_hook_covers_event(
+        {"workspacePaths": [str(ws)], "cwd": str(ws)},
+        event_name="PreToolUse",
+        tool_name="run_command",
+    )
+
+    # 2. 在 ~/.gemini/config 自身目录下不得误判为工作区 Hook
+    assert not hook_mod._workspace_hook_covers_event(
+        {"workspacePaths": [str(global_cfg_dir)], "cwd": str(global_cfg_dir)},
+        event_name="Stop",
+    )
+
+    # 3. 工作区 hooks.json 为 enabled=false 时不得避让
+    ws_hooks_path.write_text(
+        json.dumps(
+            {
+                "ai-connector": {
+                    "enabled": False,
+                    "Stop": [{"type": "command", "command": "echo ws-stop"}],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert not hook_mod._workspace_hook_covers_event(
+        {"workspacePaths": [str(ws)], "cwd": str(ws)},
+        event_name="Stop",
+    )
+
+    # 4. 启用工作区 Hook 后，实际走 _handle_stop / _handle_pre_tool_use 验证不请求网关
+    ws_hooks_path.write_text(
+        json.dumps(
+            {
+                "ai-connector": {
+                    "enabled": True,
+                    "PreToolUse": [
+                        {
+                            "matcher": "ask_question",
+                            "hooks": [{"type": "command", "command": "echo ws-ask"}],
+                        }
+                    ],
+                    "Stop": [{"type": "command", "command": "echo ws-stop"}],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert hook_mod._handle_stop(
+        {
+            "hookEventName": "Stop",
+            "conversationId": "conv-skip-1",
+            "workspacePaths": [str(ws)],
+            "cwd": str(ws),
+            "fullyIdle": True,
+            "terminationReason": "NO_TOOL_CALL",
+        },
+        config_path=tmp_config_path,
+        timeout_override=1,
+        skip_if_workspace_hook=True,
+    ) == {"decision": "stop"}
+    assert hook_mod._handle_pre_tool_use(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-skip-1",
+            "workspacePaths": [str(ws)],
+            "cwd": str(ws),
+            "toolCall": {"id": "c1", "name": "ask_question", "args": {}},
+        },
+        config_path=tmp_config_path,
+        timeout_override=1,
+        permission_prompt_mode=True,
+        skip_if_workspace_hook=True,
+    ) == {"decision": "allow"}
+
+    # 5. 网关短时间窗幂等去重兜底：10s 内同会话同摘要的 2 条不同 event_id 仅落盘并推送 1 次
+    from ai_connector.config import load_config
+
+    ensure_config(tmp_config_path)
+    cfg = load_config(tmp_config_path)
+    channel = MockChannel(initially_connected=True)
+    with CoreGatewayDaemon(cfg, channel=channel) as daemon:
+        ev1, msg1 = daemon.approval_engine.submit_event_with_receipt(
+            {
+                "event_id": "ags_dup_1",
+                "session_id": "conv-dup",
+                "source": "antigravity_hook",
+                "event_type": "task_completed",
+                "state": "Done",
+                "voice_brief": "任务已完成",
+                "summary": "同一轮重复上报摘要",
+            }
+        )
+        ev2, msg2 = daemon.approval_engine.submit_event_with_receipt(
+            {
+                "event_id": "ags_dup_2",
+                "session_id": "conv-dup",
+                "source": "antigravity_hook",
+                "event_type": "task_completed",
+                "state": "Done",
+                "voice_brief": "任务已完成",
+                "summary": "同一轮重复上报摘要",
+            }
+        )
+        assert ev2.event_id == ev1.event_id
+        assert msg2 == msg1
+        assert len(channel.sent_event_cards) == 1
+
+        # 不同摘要应正常推送第 2 张卡片
+        ev3, _ = daemon.approval_engine.submit_event_with_receipt(
+            {
+                "event_id": "ags_dup_3",
+                "session_id": "conv-dup",
+                "source": "antigravity_hook",
+                "event_type": "task_completed",
+                "state": "Done",
+                "voice_brief": "新任务已完成",
+                "summary": "另一轮不同摘要",
+            }
+        )
+        assert ev3.event_id == "ags_dup_3"
+        assert len(channel.sent_event_cards) == 2

@@ -199,17 +199,19 @@ def _scan_harnesses(
         }
     )
 
-    # 2. Google Antigravity（原生 Hook + Sidecar + MCP）
+    # 2. Google Antigravity（默认全局 Hook + 全局 MCP + Sidecar）
     ag_dir = home_dir / ".gemini" / "antigravity"
     gemini_cfg_dir = home_dir / ".gemini" / "config"
-    ag_hooks = workspace_dir / ".agents" / "hooks.json"
+    ag_global_hooks = gemini_cfg_dir / "hooks.json"
+    ag_ws_hooks = workspace_dir / ".agents" / "hooks.json"
     ag_mcp = gemini_cfg_dir / "mcp_config.json"
     ag_gateway_sidecar = gemini_cfg_dir / "sidecars" / "ai-connector-gateway" / "sidecar.json"
     ag_bridge_sidecar = gemini_cfg_dir / "sidecars" / "ai-connector-bridge" / "sidecar.json"
-    ag_cfg_paths = [ag_hooks, ag_mcp, ag_gateway_sidecar, ag_bridge_sidecar]
+    ag_cfg_paths = [ag_global_hooks, ag_ws_hooks, ag_mcp, ag_gateway_sidecar, ag_bridge_sidecar]
     ag_existing = [str(p) for p in ag_cfg_paths if _safe_is_file(p)]
     ag_bin = bool(which_fn("agy"))
-    ag_hooks_status, _ = _inspect_antigravity_hooks(ag_hooks)
+    ag_global_hooks_status, _ = _inspect_antigravity_hooks(ag_global_hooks)
+    ag_ws_hooks_status, _ = _inspect_antigravity_hooks(ag_ws_hooks)
     ag_mcp_status, _ = _inspect_mcp_config(ag_mcp)
     harnesses.append(
         {
@@ -223,13 +225,17 @@ def _scan_harnesses(
                 or _safe_exists(gemini_cfg_dir)
                 or bool(ag_existing)
             ),
-            "configured": ag_hooks_status == "ok" or ag_mcp_status == "ok",
+            "configured": (
+                ag_global_hooks_status == "ok"
+                or ag_ws_hooks_status == "ok"
+                or ag_mcp_status == "ok"
+            ),
             "integration_mode": "native_hooks",
             "setup_target": "antigravity",
             "config_paths": [str(p) for p in ag_cfg_paths],
             "existing_config_paths": ag_existing,
             "recommended_command": "ai-conn setup --target antigravity --channel feishu --write --non-interactive",
-            "notes": "支持工作区 Hooks（PreToolUse / Stop）、全局 MCP、Core Gateway 自动托管 Sidecar 与 Desktop Bridge Sidecar。",
+            "notes": "默认支持全局 Hooks（~/.gemini/config/hooks.json，含权限审查与工作区避让）、全局 MCP、Core Gateway 自动托管 Sidecar 与 Desktop Bridge Sidecar。",
         }
     )
 

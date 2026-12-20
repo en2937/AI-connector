@@ -155,3 +155,26 @@ def test_codex_optional_user_hooks_preserve_unrelated_hooks(tmp_path):
         assert "ai_connector.hooks.codex_hook" in got["hooks"][event][-1]["hooks"][0]["command"]
     codex_user_hooks(path, tmp_path / "connector.toml")
     assert path.read_bytes() == first
+
+
+def test_gui_plan_supports_antigravity_global_hooks(tmp_path):
+    import json
+    p = make_plan(tmp_path, ("antigravity",))
+    global_dir = tmp_path / "home" / ".gemini" / "config"
+    p = replace(
+        p,
+        antigravity_user_hooks=global_dir / "hooks.json",
+        antigravity_user_mcp=global_dir / "mcp_config.json",
+    )
+    assert str(global_dir / "hooks.json") in p.preview()
+    assert str(p.workspace / ".agents") not in p.preview()
+    ok, log = apply_plan(p)
+    assert ok, log
+    assert (global_dir / "hooks.json").is_file()
+    assert (global_dir / "mcp_config.json").is_file()
+    assert (global_dir / "rules" / "feishu-summary.md").is_file()
+    assert not (p.workspace / ".agents" / "hooks.json").exists()
+    hooks_data = json.loads((global_dir / "hooks.json").read_text(encoding="utf-8"))
+    pre_cmd = hooks_data["ai-connector"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert "--permission-prompt-mode" in pre_cmd
+    assert "--skip-if-workspace-hook" in pre_cmd

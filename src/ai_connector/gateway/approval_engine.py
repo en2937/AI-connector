@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hmac
 import threading
+import time
 import uuid
 import unicodedata
 import re
@@ -115,6 +116,11 @@ class ApprovalEngine:
         self._original_payloads: dict[str, DualLayerPayload] = {}
         self._message_to_approval: dict[str, str] = {}
         self._approval_to_message: dict[str, str] = {}
+        # 短时间窗幂等去重表：防止全局与工作区 Hook 双重触发同一条 Antigravity 终态事件导致重复发卡
+        self._recent_ag_stop_events: dict[
+            tuple[str, str, str, str, str], tuple[float, EventRecord | None, str | None]
+        ] = {}
+        self._ag_stop_dedupe_window_seconds = 10.0
 
     def set_channel(self, channel: InteractionChannel | None) -> None:
         """动态绑定或替换交互通道。"""
@@ -1064,34 +1070,92 @@ class ApprovalEngine:
                     None,
                 )
 
-        dual_payload = self._info_generator.generate_for_event(
-            event_id=event_id,
-            session_id=session_id,
-            source=source,
-            event_type=event_type,
-            state=state,
-            severity=severity,
-            voice_brief=voice_brief_in if isinstance(voice_brief_in, str) else None,
-            summary=summary if isinstance(summary, str) else None,
-            metrics=metrics if isinstance(metrics, dict) else None,
-            metadata=metadata if isinstance(metadata, dict) else None,
-            verified_codex_result=verified_codex_result,
-        )
+        # 对短时间窗内完全相同的 Antigravity 终态事件做幂等去重（兜底防范全局+工作区 Hook 双挂重复发卡）
+        ag_dedupe_key: tuple[str, str, str, str, str] | None = None
+        ag_dedupe_ts: float | None = None
+        if (
+            source == SourceKind.ANTIGRAVITY_HOOK.value
+            and event_type in {"task_completed", "agent_error"}
+            and not verified_codex_result
+        ):
+            ag_dedupe_key = (
+                source,
+                session_id,
+                event_type,
+                state.value,
+                str(summary or "").strip(),
+            )
+            now_mono = time.monotonic()
+            with self._lock:
+                expired_keys = [
+                    k
+                    for k, (ts, _, _) in self._recent_ag_stop_events.items()
+                    if now_mono - ts > self._ag_stop_dedupe_window_seconds
+                ]
+                for k in expired_keys:
+                    self._recent_ag_stop_events.pop(k, None)
+                cached = self._recent_ag_stop_events.get(ag_dedupe_key)
+                if cached is not None:
+                    _, prev_record, prev_msg_id = cached
+                    if prev_record is not None:
+                        return prev_record, prev_msg_id
+                    return (
+                        EventRecord(
+                            id=0,
+                            event_id=event_id,
+                            session_id=session_id,
+                            source=source,
+                            event_type=event_type,
+                            state=state.value,
+                            severity=severity,
+                            voice_brief=voice_brief_in if isinstance(voice_brief_in, str) else "",
+                            summary=summary if isinstance(summary, str) else None,
+                            metrics=metrics if isinstance(metrics, dict) else {},
+                            metadata=metadata if isinstance(metadata, dict) else {},
+                            created_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                            created_at_ms=int(datetime.now(timezone.utc).timestamp() * 1000),
+                        ),
+                        None,
+                    )
+                self._recent_ag_stop_events[ag_dedupe_key] = (now_mono, None, None)
+                ag_dedupe_ts = now_mono
 
-        record = self._storage.append_event(
-            {
-                "event_id": event_id,
-                "session_id": session_id,
-                "source": source,
-                "event_type": event_type,
-                "state": state.value,
-                "severity": severity,
-                "voice_brief": dual_payload.voice_brief,
-                "summary": summary,
-                "metrics": metrics,
-                "metadata": metadata,
-            }
-        )
+        try:
+            dual_payload = self._info_generator.generate_for_event(
+                event_id=event_id,
+                session_id=session_id,
+                source=source,
+                event_type=event_type,
+                state=state,
+                severity=severity,
+                voice_brief=voice_brief_in if isinstance(voice_brief_in, str) else None,
+                summary=summary if isinstance(summary, str) else None,
+                metrics=metrics if isinstance(metrics, dict) else None,
+                metadata=metadata if isinstance(metadata, dict) else None,
+                verified_codex_result=verified_codex_result,
+            )
+
+            record = self._storage.append_event(
+                {
+                    "event_id": event_id,
+                    "session_id": session_id,
+                    "source": source,
+                    "event_type": event_type,
+                    "state": state.value,
+                    "severity": severity,
+                    "voice_brief": dual_payload.voice_brief,
+                    "summary": summary,
+                    "metrics": metrics,
+                    "metadata": metadata,
+                }
+            )
+        except Exception:
+            if ag_dedupe_key is not None and ag_dedupe_ts is not None:
+                with self._lock:
+                    cur = self._recent_ag_stop_events.get(ag_dedupe_key)
+                    if cur is not None and cur[0] == ag_dedupe_ts and cur[1] is None:
+                        self._recent_ag_stop_events.pop(ag_dedupe_key, None)
+            raise
 
         with self._lock:
             channel = self._channel
@@ -1141,6 +1205,16 @@ class ApprovalEngine:
                     sent_message_id = delivery.message_id
             except Exception:
                 pass
+
+        if ag_dedupe_key is not None and ag_dedupe_ts is not None:
+            with self._lock:
+                cur = self._recent_ag_stop_events.get(ag_dedupe_key)
+                if cur is not None and cur[0] == ag_dedupe_ts:
+                    self._recent_ag_stop_events[ag_dedupe_key] = (
+                        ag_dedupe_ts,
+                        record,
+                        sent_message_id,
+                    )
 
         if is_task_lifecycle_event and event_dispatched_cb is not None:
             try:

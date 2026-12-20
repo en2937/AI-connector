@@ -95,7 +95,7 @@ $env:AI_CONNECTOR_FEISHU_APP_SECRET = "你的AppSecret"
    uv run ai-conn setup --target antigravity --channel feishu --write --non-interactive
    uv run ai-conn setup --target mcp --mcp-config ~/.gemini/config/mcp_config.json --write --non-interactive
    ```
-   - 该命令会自动合并工作区 [.agents/hooks.json](../.agents/hooks.json)（默认已启用 `"enabled": true`），并在 `~/.gemini/config/sidecars/` 下生成 **`AI-connector Core Gateway`** 与 **`AI-connector Desktop Bridge`** 两个 Sidecar；
+   - 该命令**默认**会合并全局 `~/.gemini/config/hooks.json`（含 `--permission-prompt-mode` 权限审查、`ask_question` 转发、非阻塞 `Stop` 及 `--skip-if-workspace-hook` 工作区避让）、全局 `~/.gemini/config/mcp_config.json` 与全局规则，并在 `~/.gemini/config/sidecars/` 下生成 **`AI-connector Core Gateway`** 与 **`AI-connector Desktop Bridge`** 两个 Sidecar；若仅需挂载当前工作区，可追加 `--antigravity-hooks ./.agents/hooks.json`；
    - 若使用 Sidecar 自动托管，请将 `AI_CONNECTOR_FEISHU_APP_ID` 与 `AI_CONNECTOR_FEISHU_APP_SECRET` 设为**系统/用户级持久化环境变量**，重启 Antigravity 并在 Automations 面板启用上述两个 Sidecar，即可随桌面端自动拉起保活，无需每次手动开终端；
    - 若暂不启用 Sidecar，可在配置好环境变量的终端手动运行 `uv run ai-conn gateway --channel feishu`，并用 `uv run ai-conn status` 确认 `channel_connected` 与 `desktop_bridge` 状态（临时测试桌面桥接也可在对话内执行 `ai-conn desktop-bridge --register-once`）。
 2. **默认 Hook 能力与可选权限弹窗转发**：

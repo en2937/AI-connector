@@ -37,6 +37,7 @@ class Plan:
     antigravity_user_mcp: Path | None = None
     remote_root: Path | None = None
     codex_user_notifications: bool = False
+    antigravity_user_hooks: Path | None = None
 
     def validate(self):
         if not self.agents or not set(self.agents) <= AGENTS.keys():
@@ -56,8 +57,13 @@ class Plan:
         if self.remote_root is not None:
             paths.append(f"飞书远程项目根（不启用远程执行）：{explicit_project_root(self.remote_root)}")
         if "antigravity" in self.agents:
-            paths += [self.workspace/".agents"/name for name in
-                      ("hooks.json", "mcp_config.json", "rules/agent-delegation.md")]
+            if self.antigravity_user_hooks is not None:
+                paths.append(self.antigravity_user_hooks)
+                paths.append(self.antigravity_user_hooks.parent / "rules/agent-delegation.md")
+                paths.append(self.antigravity_user_hooks.parent / "rules/feishu-summary.md")
+            else:
+                paths += [self.workspace/".agents"/name for name in
+                          ("hooks.json", "mcp_config.json", "rules/agent-delegation.md")]
         if "antigravity" in self.agents and self.antigravity_user_mcp:
             paths.append(self.antigravity_user_mcp)
         if "deepseek-harness" in self.agents:
@@ -90,8 +96,12 @@ class Plan:
             text.append("Codex：重新加载 MCP 配置。桌面结束通知要按 docs/codex-agent-adapter.md 配置并在 Settings → Hooks 审核信任 Stop / Interrupt；"
                         "飞书远程启动还需显式配置 Codex App Server、工作区白名单和操作者白名单。MCP 注册不等于远程启动。")
         if "antigravity" in self.agents:
-            text.append("Antigravity：以所选项目目录打开，审核项目 Hooks/MCP。避免与已有网关争抢，本向导不写全局 Sidecar；"
-                        "若需要桌面桥或独立自动启动，按 docs/agent-setup-guide.md 的 Antigravity 部分单独配置。")
+            if self.antigravity_user_hooks is not None:
+                text.append("Antigravity：重启桌面端以加载全局 Hooks/MCP（覆盖所有会话，含权限审查，并自动避让已有项目 Hook）。避免与已有网关争抢，本向导不写全局 Sidecar；"
+                            "若需要桌面桥或独立自动启动，按 docs/agent-setup-guide.md 的 Antigravity 部分单独配置。")
+            else:
+                text.append("Antigravity：以所选项目目录打开，审核项目 Hooks/MCP。避免与已有网关争抢，本向导不写全局 Sidecar；"
+                            "若需要桌面桥或独立自动启动，按 docs/agent-setup-guide.md 的 Antigravity 部分单独配置。")
         if "deepseek-harness" in self.agents:
             text.append("DeepSeek Harness：等在途任务结束后，由你重开桌面客户端加载 Cordis 插件。"
                         "若需飞书派发，按 docs/dsh-agent-adapter.md 声明 dsh、授权工作区、显式启用委派；"
@@ -228,12 +238,14 @@ def apply_plan(plan: Plan):
     out = StringIO()
     native = tuple(a for a in plan.agents if a != "codex")
     try:
+        ag_hooks_target = plan.antigravity_user_hooks or (plan.workspace/".agents"/"hooks.json")
         rc = run_setup(
             config_path=plan.config, targets=native, config_only=not native,
             channel=plan.channel, feishu_receive_id=plan.receive or None,
             feishu_receive_id_type="open_id" if plan.receive.startswith("ou_") else "chat_id",
             write_hooks=True, non_interactive=True, install_antigravity_sidecars=False,
-            antigravity_hooks_path=plan.workspace/".agents"/"hooks.json",
+            install_antigravity_mcp=(plan.antigravity_user_mcp is not None or plan.antigravity_user_hooks is None),
+            antigravity_hooks_path=ag_hooks_target,
             dsh_home=plan.dsh_home, dsh_assets_dir=plan.dsh_assets, stdout=out,
         )
         if rc:
@@ -257,6 +269,7 @@ def main(argv=None):
     p.add_argument("--workspace", type=Path, default=Path.cwd())
     p.add_argument("--codex-home", type=Path, default=Path(os.getenv("CODEX_HOME", str(Path.home()/".codex"))))
     p.add_argument("--antigravity-user-mcp", type=Path, default=Path.home()/".gemini"/"config"/"mcp_config.json")
+    p.add_argument("--antigravity-user-hooks", type=Path, default=Path.home()/".gemini"/"config"/"hooks.json")
     p.add_argument("--dsh-home", type=Path)
     p.add_argument("--dsh-assets", type=Path)
     p.add_argument("--check", action="store_true", help="仅检查 GUI 依赖，不配置。")
@@ -292,6 +305,7 @@ def main(argv=None):
     applied = False
     log = ""
     global_mcp = tk.BooleanVar(value=True)
+    global_ag_hooks = tk.BooleanVar(value=True)
     remote_root = tk.StringVar()
     codex_notifications = tk.BooleanVar(value=False)
     planned = None
@@ -303,7 +317,8 @@ def main(argv=None):
                     channel.get(), receive.get().strip(),
                     o.antigravity_user_mcp if global_mcp.get() else None,
                     Path(remote_root.get().strip()) if remote_root.get().strip() else None,
-                    codex_notifications.get())
+                    codex_notifications.get(),
+                    o.antigravity_user_hooks if global_ag_hooks.get() else None)
 
     def worker(fn, callback):
         nonlocal busy
@@ -384,7 +399,7 @@ def main(argv=None):
                 ttk.Checkbutton(body, text=name + found, variable=picks[key]).grid(row=row, column=0, sticky="w", pady=5)
             ttk.Button(body, text="重新只读扫描", command=scan, state="disabled" if busy else "normal").grid(row=4,column=0,sticky="w")
         elif step == 1:
-            ttk.Label(body,text="项目目录（Antigravity Hook 写入这里）").grid(row=1,column=0,sticky="w")
+            ttk.Label(body,text="项目目录（取消下方全局 Hook 时写入这里）").grid(row=1,column=0,sticky="w")
             ttk.Entry(body,textvariable=workspace).grid(row=2,column=0,sticky="ew")
             def browse():
                 result = filedialog.askdirectory(initialdir=workspace.get())
@@ -395,10 +410,11 @@ def main(argv=None):
             ttk.Radiobutton(body,text="飞书通道（需要随后手动配置）", variable=channel, value="feishu").grid(row=4,column=0,sticky="w")
             ttk.Label(body,text="飞书接收 ID（可留空稍后填；此处不收集 App Secret）").grid(row=5,column=0,sticky="w")
             ttk.Entry(body,textvariable=receive).grid(row=6,column=0,sticky="ew")
-            ttk.Checkbutton(body, text="Antigravity 用户级 MCP（新工作区可用）", variable=global_mcp).grid(row=7,column=0,sticky="w")
-            ttk.Label(body,text="飞书远程项目根（可留空，不会自动启用远程执行）").grid(row=8,column=0,sticky="w")
-            ttk.Entry(body,textvariable=remote_root).grid(row=9,column=0,sticky="ew")
-            ttk.Checkbutton(body, text="Codex 用户级完成通知（覆盖所有项目，仍须审查 Hook）", variable=codex_notifications).grid(row=10,column=0,sticky="w")
+            ttk.Checkbutton(body, text="Antigravity 全局通知与权限审查（覆盖所有会话，自动避让项目 Hook）", variable=global_ag_hooks).grid(row=7,column=0,sticky="w")
+            ttk.Checkbutton(body, text="Antigravity 用户级 MCP（新工作区可用）", variable=global_mcp).grid(row=8,column=0,sticky="w")
+            ttk.Label(body,text="飞书远程项目根（可留空，不会自动启用远程执行）").grid(row=9,column=0,sticky="w")
+            ttk.Entry(body,textvariable=remote_root).grid(row=10,column=0,sticky="ew")
+            ttk.Checkbutton(body, text="Codex 用户级完成通知（覆盖所有项目，仍须审查 Hook）", variable=codex_notifications).grid(row=11,column=0,sticky="w")
         elif step == 2:
             text("将处理以下路径，已有文件由安装逻辑备份、保留无关配置。\n\n" + planned.preview()
                  + ("\n\n" + log if log else ""), 2)
@@ -407,7 +423,7 @@ def main(argv=None):
         else:
             text(planned.manual(), 2)
         bar = ttk.Frame(body)
-        bar.grid(row=8,column=0,sticky="ew",pady=(18,0))
+        bar.grid(row=12,column=0,sticky="ew",pady=(18,0))
         ttk.Label(bar,text="正在处理，请稍候…" if busy else ("本地配置已完成" if applied else "")).pack(side="left")
         ttk.Button(bar,text="完成" if step==3 else "下一步", command=next_page,
                    state="disabled" if busy or (step==2 and not applied) else "normal").pack(side="right")

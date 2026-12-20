@@ -153,15 +153,67 @@ def update_toml_section_keys(
     return newline.join(lines) + newline
 
 
+def default_antigravity_global_hooks_path() -> Path:
+    """返回 Google Antigravity 全局生命周期 Hooks 路径（覆盖本机全部工作区）。"""
+    return Path.home() / ".gemini" / "config" / "hooks.json"
+
+
+def default_antigravity_global_mcp_path() -> Path:
+    """返回 Google Antigravity 全局 MCP 配置路径。"""
+    return Path.home() / ".gemini" / "config" / "mcp_config.json"
+
+
+def _is_antigravity_global_hooks_path(path: Path) -> bool:
+    """判断路径是否指向 `~/.gemini/config/hooks.json` 全局 Hooks 配置。"""
+    lowered = [part.lower() for part in path.parts]
+    return len(lowered) >= 3 and lowered[-3:] == [".gemini", "config", "hooks.json"]
+
+
+def _is_path_inside(candidate: Path, parent: Path) -> bool:
+    try:
+        resolved_cand = candidate.resolve()
+        resolved_parent = parent.resolve()
+    except OSError:
+        return False
+    if os.name == "nt":
+        c_str = os.path.normcase(str(resolved_cand))
+        p_str = os.path.normcase(str(resolved_parent)).rstrip("\\/")
+        return c_str == p_str or c_str.startswith(p_str + os.sep)
+    return resolved_cand == resolved_parent or resolved_cand.is_relative_to(resolved_parent)
+
+
+def _find_global_binary(binary_name: str, *, repo_dir: Path | None) -> str | None:
+    """查找位于系统全局 PATH 的入口；排除仓库私有 `.venv`，避免桌面端脱离虚拟环境后失效。"""
+    found = shutil.which(binary_name)
+    if not found:
+        return None
+    if repo_dir is not None and _is_path_inside(Path(found), repo_dir / ".venv"):
+        return None
+    return binary_name
+
+
 def _resolve_command_prefix(
     binary_name: str,
     *,
     repo_dir: Path | None,
     prefer_global: bool = True,
+    prefer_absolute_venv: bool = False,
 ) -> tuple[str, list[str]]:
-    """返回可执行命令及其参数前缀；优先 PATH 全局入口，开发态可回退至 uv run --no-sync。"""
-    if prefer_global and shutil.which(binary_name):
+    """返回可执行命令及其参数前缀；优先真实全局 PATH，仓库开发态按需用绝对路径或 uv run。"""
+    if prefer_global and _find_global_binary(binary_name, repo_dir=repo_dir):
         return binary_name, []
+    if prefer_absolute_venv and repo_dir is not None:
+        scripts_dir = repo_dir / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+        if binary_name == "ai-conn-hook":
+            venv_py = scripts_dir / ("python.exe" if os.name == "nt" else "python")
+            hook_script = (
+                repo_dir / "src" / "ai_connector" / "antigravity" / "antigravity_hook.py"
+            )
+            if venv_py.is_file() and hook_script.is_file():
+                return str(venv_py), ["-B", str(hook_script)]
+        venv_bin = scripts_dir / (f"{binary_name}.exe" if os.name == "nt" else binary_name)
+        if venv_bin.is_file():
+            return str(venv_bin), []
     if repo_dir is not None and shutil.which("uv"):
         return "uv", [
             "run",
@@ -242,9 +294,15 @@ def build_antigravity_hooks_snippet(
     *,
     repo_dir: Path | None,
     include_permission_prompts: bool = False,
+    skip_if_workspace_hook: bool = False,
+    global_mode: bool = False,
 ) -> dict[str, Any]:
-    """生成 Antigravity .agents/hooks.json 所需的 ai-connector 配置片段。"""
-    cmd_bin, prefix = _resolve_command_prefix("ai-conn-hook", repo_dir=repo_dir)
+    """生成 Antigravity 全局或工作区 hooks.json 所需的 ai-connector 配置片段。"""
+    cmd_bin, prefix = _resolve_command_prefix(
+        "ai-conn-hook",
+        repo_dir=repo_dir,
+        prefer_absolute_venv=global_mode,
+    )
     if include_permission_prompts:
         matcher = ANTIGRAVITY_PERMISSION_PROMPT_MATCHER
         pre_args = [
@@ -262,6 +320,10 @@ def build_antigravity_hooks_snippet(
             "--timeout",
             "300",
         ]
+    stop_args = ["--event", "Stop", "--timeout", "10"]
+    if skip_if_workspace_hook:
+        pre_args.append("--skip-if-workspace-hook")
+        stop_args.append("--skip-if-workspace-hook")
     return {
         "ai-connector": {
             "enabled": True,
@@ -287,7 +349,7 @@ def build_antigravity_hooks_snippet(
                     "command": format_command_line(
                         cmd_bin,
                         prefix,
-                        ["--event", "Stop", "--timeout", "10"],
+                        stop_args,
                     ),
                     "timeout": 15,
                 }
@@ -296,15 +358,46 @@ def build_antigravity_hooks_snippet(
     }
 
 
+def _build_global_feishu_summary_rule(repo_dir: Path | None) -> str:
+    """构造带 always_on frontmatter 的全局飞书任务摘要规则文本。"""
+    frontmatter = (
+        "---\n"
+        "trigger: always_on\n"
+        "description: 每次任务完成输出最终回复时，在末尾附带 80–200 字（不超过 250 字）的飞书任务摘要块\n"
+        "---\n\n"
+    )
+    if repo_dir is not None:
+        src_rule = repo_dir / ".agents" / "rules" / "feishu-summary.md"
+        if src_rule.is_file():
+            body = src_rule.read_text(encoding="utf-8").lstrip()
+            if body.startswith("---\n"):
+                return body
+            return frontmatter + body
+    return (
+        frontmatter
+        + "# 任务完成反馈与飞书精简摘要规范\n\n"
+        + "每次完成任务并输出最终回复时，于回复最末尾空一行加分隔线 `---` 后附带：\n\n"
+        + "```markdown\n---\n\n📋 **任务摘要**\n<80–200 字、不超过 250 字的纯文本摘要>\n```\n\n"
+        + "摘要块内禁止使用代码块、链接、图片或表格，严禁包含密钥或敏感绝对路径。\n"
+    )
+
+
 def build_mcp_server_snippet(
-    *, repo_dir: Path | None, agent_id: str | None = None
+    *,
+    repo_dir: Path | None,
+    agent_id: str | None = None,
+    prefer_absolute_venv: bool = False,
 ) -> dict[str, Any]:
     """生成标准 mcpServers.ai-connector Stdio 配置片段。
 
     传入 agent_id 时注入 AI_CONNECTOR_AGENT_ID，供网关识别调用者身份；
     未传入时保持旧配置兼容（不写入该变量）。
     """
-    cmd_bin, prefix = _resolve_command_prefix("ai-conn-mcp", repo_dir=repo_dir)
+    cmd_bin, prefix = _resolve_command_prefix(
+        "ai-conn-mcp",
+        repo_dir=repo_dir,
+        prefer_absolute_venv=prefer_absolute_venv,
+    )
     env: dict[str, str] = {"PYTHONUTF8": "1"}
     cleaned_agent = (agent_id or "").strip()
     if cleaned_agent:
@@ -563,6 +656,7 @@ def run_setup(
     antigravity_hooks_path: Path | None = None,
     antigravity_sidecars_dir: Path | None = None,
     install_antigravity_sidecars: bool = True,
+    install_antigravity_mcp: bool = True,
     mcp_config_path: Path | None = None,
     mcp_agent_id: str | None = None,
     dsh_home: Path | None = None,
@@ -669,9 +763,10 @@ def run_setup(
     effective_repo_dir = detect_repo_dir(repo_dir)
     target_paths = {
         "claude-code": (claude_settings_path or (Path.home() / ".claude" / "settings.json")).expanduser(),
-        "antigravity": (antigravity_hooks_path or (Path.cwd() / ".agents" / "hooks.json")).expanduser(),
+        "antigravity": (antigravity_hooks_path or default_antigravity_global_hooks_path()).expanduser(),
         "mcp": (mcp_config_path or (Path.cwd() / ".agents" / "mcp_config.json")).expanduser(),
     }
+    is_global_ag_hooks = _is_antigravity_global_hooks_path(target_paths["antigravity"])
     explicit_mcp_agent_id = (mcp_agent_id or "").strip() or None
 
     for target_name in resolved_targets:
@@ -683,9 +778,14 @@ def run_setup(
             merge_fn = _merge_claude_settings
             label = "Claude Code Hooks"
         elif target_name == "antigravity":
-            snippet = build_antigravity_hooks_snippet(repo_dir=effective_repo_dir)
+            snippet = build_antigravity_hooks_snippet(
+                repo_dir=effective_repo_dir,
+                include_permission_prompts=is_global_ag_hooks,
+                skip_if_workspace_hook=is_global_ag_hooks,
+                global_mode=is_global_ag_hooks,
+            )
             merge_fn = _merge_antigravity_hooks
-            label = "Antigravity Hooks"
+            label = "Antigravity 全局 Hooks" if is_global_ag_hooks else "Antigravity Hooks"
         else:
             inferred_agent_id = explicit_mcp_agent_id or (
                 "antigravity"
@@ -696,7 +796,9 @@ def run_setup(
                 else None
             )
             snippet = build_mcp_server_snippet(
-                repo_dir=effective_repo_dir, agent_id=inferred_agent_id
+                repo_dir=effective_repo_dir,
+                agent_id=inferred_agent_id,
+                prefer_absolute_venv=_looks_like_antigravity_mcp_path(dest_path),
             )
             merge_fn = _merge_mcp_config
             label = (
@@ -727,11 +829,13 @@ def run_setup(
             same_mcp_path = ag_mcp_path.resolve() == mcp_dest.resolve()
         except OSError:
             same_mcp_path = ag_mcp_path == mcp_dest
-        # Antigravity 工作区 MCP 必须注入调用者身份 AI_CONNECTOR_AGENT_ID=antigravity；
+        # Antigravity 全局/工作区 MCP 必须注入调用者身份 AI_CONNECTOR_AGENT_ID=antigravity；
         # 若 mcp 目标已写入同一路径则跳过，避免重复备份与冲突。
-        if not ("mcp" in resolved_targets and same_mcp_path):
+        if install_antigravity_mcp and not ("mcp" in resolved_targets and same_mcp_path):
             ag_mcp_snippet = build_mcp_server_snippet(
-                repo_dir=effective_repo_dir, agent_id="antigravity"
+                repo_dir=effective_repo_dir,
+                agent_id="antigravity",
+                prefer_absolute_venv=is_global_ag_hooks,
             )
             if write_hooks:
                 written_mcp, mcp_backup = safe_merge_json_file(
@@ -762,6 +866,23 @@ def run_setup(
             out.write(
                 f"\n--- [Antigravity 委派规则] 建议写入路径: {rule_path}（使用 --write 自动生成）---\n"
             )
+        if is_global_ag_hooks:
+            summary_rule_path = ag_hooks_path.parent / "rules" / "feishu-summary.md"
+            if write_hooks:
+                # 仅在尚无全局摘要规则时写入，保留用户可能定制过的版本
+                if not summary_rule_path.is_file():
+                    written_summary, _ = write_generated_text(
+                        summary_rule_path,
+                        _build_global_feishu_summary_rule(effective_repo_dir),
+                        backup_existing=False,
+                    )
+                    out.write(f"- [Antigravity 全局摘要规则] 已写入: {written_summary}\n")
+                else:
+                    out.write(f"- [Antigravity 全局摘要规则] 已存在，原样保留: {summary_rule_path}\n")
+            else:
+                out.write(
+                    f"\n--- [Antigravity 全局摘要规则] 建议写入路径: {summary_rule_path}（使用 --write 且不存在时自动生成）---\n"
+                )
 
     dsh_enabled = "deepseek-harness" in resolved_targets
     if dsh_enabled:
@@ -1255,13 +1376,55 @@ def collect_doctor_checks(
 
     # 6. Hook / MCP / Antigravity Sidecar 挂载状态检查
     claude_path = (claude_settings_path or (Path.home() / ".claude" / "settings.json")).expanduser()
-    ag_path = (antigravity_hooks_path or (Path.cwd() / ".agents" / "hooks.json")).expanduser()
+    if antigravity_hooks_path is not None:
+        ag_status, ag_summary = _inspect_antigravity_hooks(antigravity_hooks_path.expanduser())
+    else:
+        ag_global_status, ag_global_summary = _inspect_antigravity_hooks(
+            default_antigravity_global_hooks_path()
+        )
+        ag_ws_status, ag_ws_summary = _inspect_antigravity_hooks(
+            Path.cwd() / ".agents" / "hooks.json"
+        )
+        if ag_global_status == "invalid" or ag_ws_status == "invalid":
+            ag_status = "invalid"
+            ag_summary = "; ".join(
+                s for st, s in ((ag_global_status, ag_global_summary), (ag_ws_status, ag_ws_summary))
+                if st == "invalid"
+            )
+        elif ag_global_status == "ok":
+            ag_status, ag_summary = "ok", ag_global_summary
+        elif ag_ws_status == "ok":
+            ag_status, ag_summary = "ok", ag_ws_summary
+        elif ag_global_status == "unconfigured":
+            ag_status, ag_summary = ag_global_status, ag_global_summary
+        else:
+            ag_status, ag_summary = ag_ws_status, ag_ws_summary
     sidecars_root = (
         antigravity_sidecars_dir or (Path.home() / ".gemini" / "config" / "sidecars")
     ).expanduser()
     ag_gw_sidecar_path = sidecars_root / DEFAULT_GATEWAY_SIDECAR_NAME / "sidecar.json"
     ag_bridge_sidecar_path = sidecars_root / DEFAULT_BRIDGE_SIDECAR_NAME / "sidecar.json"
-    mcp_path = (mcp_config_path or (Path.cwd() / ".agents" / "mcp_config.json")).expanduser()
+    if mcp_config_path is not None:
+        mcp_status, mcp_summary = _inspect_mcp_config(mcp_config_path.expanduser())
+    else:
+        mcp_global_status, mcp_global_summary = _inspect_mcp_config(
+            default_antigravity_global_mcp_path()
+        )
+        mcp_ws_status, mcp_ws_summary = _inspect_mcp_config(
+            Path.cwd() / ".agents" / "mcp_config.json"
+        )
+        if mcp_global_status == "invalid" or mcp_ws_status == "invalid":
+            mcp_status = "invalid"
+            mcp_summary = "; ".join(
+                s for st, s in ((mcp_global_status, mcp_global_summary), (mcp_ws_status, mcp_ws_summary))
+                if st == "invalid"
+            )
+        elif mcp_global_status == "ok":
+            mcp_status, mcp_summary = "ok", mcp_global_summary
+        elif mcp_ws_status == "ok":
+            mcp_status, mcp_summary = "ok", mcp_ws_summary
+        else:
+            mcp_status, mcp_summary = mcp_ws_status, mcp_ws_summary
     resolved_dsh_home = resolve_dsh_home(dsh_home)
     resolved_dsh_assets = resolve_dsh_assets_dir(dsh_assets_dir)
     dsh_res = inspect_dsh_integration(
@@ -1272,7 +1435,7 @@ def collect_doctor_checks(
 
     inspections = [
         ("Claude Code", *_inspect_claude_hooks(claude_path)),
-        ("Antigravity", *_inspect_antigravity_hooks(ag_path)),
+        ("Antigravity", ag_status, ag_summary),
         (
             "Antigravity Gateway Sidecar",
             *_inspect_antigravity_sidecar(
@@ -1290,7 +1453,7 @@ def collect_doctor_checks(
             ),
         ),
         ("DeepSeek Harness", dsh_res["status"], dsh_res["summary"]),
-        ("MCP", *_inspect_mcp_config(mcp_path)),
+        ("MCP", mcp_status, mcp_summary),
     ]
     invalid_msgs = [desc for _, st, desc in inspections if st == "invalid"]
     ok_msgs = [desc for _, st, desc in inspections if st == "ok"]
