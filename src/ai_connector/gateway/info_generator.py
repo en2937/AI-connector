@@ -1089,24 +1089,41 @@ class DualLayerInfoGenerator:
         """审批终结后生成原地刷新卡片所需的双层负载。"""
         orig_card = original.card_payload
         kind = orig_card.interaction_kind
+        is_local_desktop = decision.decided_by == "human_cli"
         if kind == "ask_question":
             if decision.behavior == "allow":
                 final_state = AgentState.DONE
-                title = "AI-connector · 已收到人工判断"
-                brief_raw = "已收到你的回答，Agent 继续执行。"
+                title = (
+                    "AI-connector · 已在电脑端收到人工判断"
+                    if is_local_desktop
+                    else "AI-connector · 已收到人工判断"
+                )
+                brief_raw = (
+                    "已在电脑端提交回答，Agent 继续执行。"
+                    if is_local_desktop
+                    else "已收到你的回答，Agent 继续执行。"
+                )
                 if decision.request_id.startswith("apr_codex_async_"):
                     brief_raw = "已收到回答，收齐后将提交至原 Codex 对话。"
             elif decision.fail_closed_triggered:
                 final_state = AgentState.ERROR
                 title = "AI-connector · 远程回答超时（已回退本地）"
-                brief_raw = "飞书未回复，已回退本地窗口等待。"
+                brief_raw = "未收到回复，已回退本地窗口等待。"
                 if decision.request_id.startswith("apr_codex_async_"):
                     title = "AI-connector · 问题已失效"
                     brief_raw = "未提交远程回答，请查看原 Codex 对话。"
             else:
                 final_state = AgentState.ERROR
-                title = "AI-connector · 已取消该问题"
-                brief_raw = "问题已被人工取消。"
+                title = (
+                    "AI-connector · 已在电脑端取消该问题"
+                    if is_local_desktop
+                    else "AI-connector · 已取消该问题"
+                )
+                brief_raw = (
+                    "问题已在电脑端取消。"
+                    if is_local_desktop
+                    else "问题已被人工取消。"
+                )
         elif kind == "task_followup":
             if decision.behavior == "allow":
                 final_state = AgentState.RUNNING
@@ -1119,8 +1136,16 @@ class DualLayerInfoGenerator:
         else:
             if decision.behavior == "allow":
                 final_state = AgentState.DONE
-                title = "AI-connector · 审批已批准"
-                brief_raw = "审批已通过，继续执行。"
+                title = (
+                    "AI-connector · 审批已批准（电脑端）"
+                    if is_local_desktop
+                    else "AI-connector · 审批已批准"
+                )
+                brief_raw = (
+                    "已在电脑端批准，继续执行。"
+                    if is_local_desktop
+                    else "审批已通过，继续执行。"
+                )
             elif decision.fail_closed_triggered:
                 final_state = AgentState.ERROR
                 title = "AI-connector · Fail-Closed 已拒绝"
@@ -1132,8 +1157,16 @@ class DualLayerInfoGenerator:
                     brief_raw = "链路异常，已触发 Fail-Closed 拒绝。"
             else:
                 final_state = AgentState.ERROR
-                title = "AI-connector · 审批已拒绝"
-                brief_raw = "操作已被人工拒绝。"
+                title = (
+                    "AI-connector · 审批已拒绝（电脑端）"
+                    if is_local_desktop
+                    else "AI-connector · 审批已拒绝"
+                )
+                brief_raw = (
+                    "操作已在电脑端拒绝。"
+                    if is_local_desktop
+                    else "操作已被人工拒绝。"
+                )
 
         voice_brief = clamp_voice_brief(brief_raw, self._max_chars)
         extra_fields = list(orig_card.detail_fields) + [

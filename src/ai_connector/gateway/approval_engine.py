@@ -7,6 +7,7 @@ SQLite 原子落盘与交互通道回调串联为严格 Fail-Closed 的 HITL 审
 from __future__ import annotations
 
 import hmac
+import json
 import threading
 import time
 import uuid
@@ -27,14 +28,21 @@ from ai_connector.gateway.attachment_guard import (
     ValidatedAttachment,
     validate_attachments,
 )
+from ai_connector.gateway.desktop_prompt import (
+    DesktopPromptPresenter,
+    DesktopPromptRequest,
+    DesktopPromptResponse,
+)
 from ai_connector.gateway.diagnoser import CrashDiagnoser
 from ai_connector.gateway.info_generator import (
     DualLayerInfoGenerator,
     DualLayerPayload,
     clamp_voice_brief,
+    format_source_label,
     is_task_result_event,
 )
 from ai_connector.gateway.risk_engine import RiskEngine
+from ai_connector.gateway.sanitizer import redact_secrets
 from ai_connector.jcs import compute_approval_plan_hash
 from ai_connector.protocol import (
     PROTOCOL_VERSION,
@@ -93,6 +101,7 @@ class ApprovalEngine:
         info_generator: DualLayerInfoGenerator,
         approval_config: ApprovalConfig,
         channel: InteractionChannel | None = None,
+        desktop_presenter: DesktopPromptPresenter | None = None,
         on_task_followup_dispatched: Callable[[str, str | None], None] | None = None,
         on_task_event_starting: Callable[[str], None] | None = None,
         on_task_event_dispatched: Callable[[EventRecord, str | None], None] | None = None,
@@ -103,6 +112,7 @@ class ApprovalEngine:
         self._info_generator = info_generator
         self._approval_config = approval_config
         self._channel = channel
+        self._desktop_presenter = desktop_presenter
         self._on_task_followup_dispatched = on_task_followup_dispatched
         self._on_task_event_starting = on_task_event_starting
         self._on_task_event_dispatched = on_task_event_dispatched
@@ -126,6 +136,132 @@ class ApprovalEngine:
         """动态绑定或替换交互通道。"""
         with self._lock:
             self._channel = channel
+
+    def set_desktop_presenter(
+        self, presenter: DesktopPromptPresenter | None
+    ) -> None:
+        """动态绑定或替换本机电脑端双端竞速弹窗展示器。"""
+        with self._lock:
+            self._desktop_presenter = presenter
+
+    def _should_show_desktop_prompt(
+        self, *, request_id: str, source: str, interaction_kind: str
+    ) -> bool:
+        if not getattr(self._approval_config, "desktop_prompt_enabled", True):
+            return False
+        if interaction_kind not in {"tool_approval", "ask_question"}:
+            return False
+        if request_id.startswith("apr_codex_"):
+            return False
+        allowed_sources = getattr(
+            self._approval_config,
+            "desktop_prompt_sources",
+            ("antigravity_hook", "claude_code_hook", "deepseek_harness_hook", "mcp_server"),
+        )
+        return source in allowed_sources
+
+    @staticmethod
+    def _build_local_detail_text(
+        *,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        context: dict[str, Any],
+        fallback: str,
+    ) -> str:
+        """构造供本机桌面弹窗展示的可读详情（保留本地路径，但始终脱敏密钥）。"""
+        cmd_preview = context.get("command_preview")
+        if isinstance(cmd_preview, str) and cmd_preview.strip():
+            raw = cmd_preview.strip()
+        elif isinstance(tool_input.get("CommandLine"), str) and tool_input["CommandLine"].strip():
+            raw = tool_input["CommandLine"].strip()
+        elif isinstance(tool_input.get("command"), str) and tool_input["command"].strip():
+            raw = tool_input["command"].strip()
+        elif tool_input:
+            raw = json.dumps(tool_input, ensure_ascii=False, indent=2)
+        else:
+            raw = fallback
+        cleaned = redact_secrets(raw)
+        if len(cleaned) > 1800:
+            return cleaned[:1776] + "\n...（内容过长已截断）"
+        return cleaned
+
+    def _maybe_show_desktop_prompt(
+        self,
+        *,
+        request_id: str,
+        plan_hash: str,
+        source: str,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        context: dict[str, Any],
+        dual_payload: DualLayerPayload,
+        timeout_seconds: int,
+        feishu_synced: bool,
+    ) -> None:
+        interaction_kind = dual_payload.card_payload.interaction_kind
+        if not self._should_show_desktop_prompt(
+            request_id=request_id,
+            source=source,
+            interaction_kind=interaction_kind,
+        ):
+            return
+        with self._lock:
+            presenter = self._desktop_presenter
+            still_pending = request_id in self._pending
+        if presenter is None or not still_pending:
+            return
+
+        raw_options = context.get("options")
+        local_options = (
+            tuple(
+                redact_secrets(str(item)).strip()
+                for item in raw_options
+                if isinstance(item, str) and item.strip()
+            )
+            if isinstance(raw_options, list)
+            else dual_payload.card_payload.options
+        )
+        cwd_raw = context.get("cwd")
+        cwd_text = redact_secrets(cwd_raw.strip()) if isinstance(cwd_raw, str) and cwd_raw.strip() else ""
+        prompt = DesktopPromptRequest(
+            request_id=request_id,
+            plan_hash=plan_hash,
+            interaction_kind=interaction_kind,
+            source_label=format_source_label(source),
+            title=dual_payload.card_payload.title,
+            voice_brief=dual_payload.voice_brief,
+            detail_text=self._build_local_detail_text(
+                tool_name=tool_name,
+                tool_input=tool_input,
+                context=context,
+                fallback=dual_payload.card_payload.command_or_summary,
+            ),
+            cwd=cwd_text,
+            tool_name=tool_name,
+            options=local_options,
+            timeout_seconds=timeout_seconds,
+            risk_reason=dual_payload.card_payload.risk_reason or "",
+            feishu_synced=feishu_synced,
+        )
+        try:
+            presenter.show(prompt)
+        except Exception:
+            return
+        # 若展示瞬间审批已被飞书端抢先终结，立即关闭刚弹出的桌面窗，避免残留
+        with self._lock:
+            still_pending_after = request_id in self._pending
+        if not still_pending_after:
+            self._try_close_desktop_prompt(request_id)
+
+    def _try_close_desktop_prompt(self, request_id: str) -> None:
+        with self._lock:
+            presenter = self._desktop_presenter
+        if presenter is None:
+            return
+        try:
+            presenter.close(request_id)
+        except Exception:
+            pass
 
     def pending_count(self) -> int:
         """返回当前正在挂起等待审批的请求数量。"""
@@ -369,6 +505,19 @@ class ApprovalEngine:
                 waiter.forward_timer = timer
             timer.start()
 
+            # 延迟转发窗口内立即弹出本机桌面窗，用户在电脑确认即可避免打扰飞书
+            self._maybe_show_desktop_prompt(
+                request_id=request_id,
+                plan_hash=server_plan_hash,
+                source=source,
+                tool_name=tool_name,
+                tool_input=tool_input,
+                context=context,
+                dual_payload=dual_payload,
+                timeout_seconds=timeout_seconds,
+                feishu_synced=False,
+            )
+
             if not wait:
                 return {
                     "protocol_version": PROTOCOL_VERSION,
@@ -454,6 +603,19 @@ class ApprovalEngine:
                 followup_cb(session_id, message_id)
             except Exception:
                 pass
+
+        # 双端竞速（Race Mode）：飞书发卡后同步在电脑端展示确认窗口，任一端操作立即同步另一端
+        self._maybe_show_desktop_prompt(
+            request_id=request_id,
+            plan_hash=server_plan_hash,
+            source=source,
+            tool_name=tool_name,
+            tool_input=tool_input,
+            context=context,
+            dual_payload=dual_payload,
+            timeout_seconds=timeout_seconds,
+            feishu_synced=True,
+        )
 
         if not wait:
             return {
@@ -743,12 +905,43 @@ class ApprovalEngine:
             waiter.decision = decision
             waiter.event.set()
 
+        self._try_close_desktop_prompt(approval_id)
+
         return ApprovalResolution(
             decision=decision,
             refreshed_payload=refreshed_payload,
             card_message_id=msg_id,
             already_decided=already_decided,
         )
+
+    def handle_desktop_prompt_decision(
+        self, response: DesktopPromptResponse
+    ) -> ApprovalResolution | None:
+        """处理本机电脑端桌面弹窗提交的审批或回答，原子落库并立即同步刷新飞书卡片。"""
+        if response.behavior == DecisionBehavior.ALLOW.value:
+            reason_code = DecisionReasonCode.HUMAN_APPROVED.value
+        elif response.behavior == DecisionBehavior.DENY.value:
+            reason_code = DecisionReasonCode.HUMAN_DENIED.value
+        else:
+            return None
+
+        try:
+            res = self.resolve_decision(
+                response.request_id,
+                plan_hash=response.plan_hash,
+                behavior=response.behavior,
+                reason_code=reason_code,
+                decided_by="human_cli",
+                instruction=response.instruction,
+                selected_option=response.selected_option,
+                fail_closed_triggered=False,
+            )
+        except (ApprovalNotFoundError, ValueError):
+            return None
+
+        if not res.already_decided:
+            self._try_refresh_card(res.card_message_id, res.refreshed_payload)
+        return res
 
     def _get_interaction_kind(self, approval_id: str) -> str:
         """获取指定审批单的交互类型（tool_approval / ask_question / task_followup）。"""
@@ -972,6 +1165,9 @@ class ApprovalEngine:
 
         for w in cancelled_waiters:
             self._cancel_pending_forward(w)
+
+        for dec in decisions:
+            self._try_close_desktop_prompt(dec.request_id)
 
         for msg_id, refreshed in to_refresh:
             self._try_refresh_card(msg_id, refreshed)

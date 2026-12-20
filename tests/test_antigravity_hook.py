@@ -1783,3 +1783,378 @@ def test_global_hook_skip_if_workspace_hook_and_gateway_dedupe(
         )
         assert ev3.event_id == "ags_dup_3"
         assert len(channel.sent_event_cards) == 2
+
+
+def test_permission_prompt_mode_v2_auto_turbo_and_relative_paths(
+    tmp_config_path: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """验证 V2 Auto/Turbo 预设、内置只读目录自动放行、敏感文件仍拦及相对路径按 stdin.cwd 解析。"""
+    import importlib.util
+
+    hook_script = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "ai_connector"
+        / "antigravity"
+        / "antigravity_hook.py"
+    )
+    spec = importlib.util.spec_from_file_location("_ag_hook_v2_perm", hook_script)
+    assert spec is not None and spec.loader is not None
+    hook_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook_mod)
+
+    fake_home = tmp_path / "home"
+    builtin_skill = fake_home / ".gemini" / "antigravity" / "builtin" / "skills" / "demo" / "SKILL.md"
+    builtin_skill.parent.mkdir(parents=True)
+    builtin_skill.write_text("# skill\n", encoding="utf-8")
+
+    brain_out = fake_home / ".gemini" / "antigravity" / "brain" / "conv-123" / ".system_generated" / "out.txt"
+    brain_out.parent.mkdir(parents=True)
+    brain_out.write_text("ok\n", encoding="utf-8")
+
+    ws_dir = tmp_path / "ws_other"
+    ws_dir.mkdir(parents=True)
+    (ws_dir / "notes.md").write_text("hi\n", encoding="utf-8")
+    ws_sibling = tmp_path / "ws_sibling"
+    ws_sibling.mkdir(parents=True)
+    (ws_sibling / "lib.py").write_text("x = 1\n", encoding="utf-8")
+
+    outside_dir = tmp_path / "external_dir"
+    outside_dir.mkdir(parents=True)
+    outside_doc = outside_dir / "readme.txt"
+    outside_doc.write_text("doc\n", encoding="utf-8")
+    outside_env = outside_dir / ".env"
+    outside_env.write_text("SECRET=1\n", encoding="utf-8")
+
+    # 构造 projects/*.json：同一项目同时绑定 ws_dir 与 ws_sibling
+    ag_cfg_dir = fake_home / ".gemini" / "config"
+    ag_cfg_dir.mkdir(parents=True, exist_ok=True)
+    projects_dir = ag_cfg_dir / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    (projects_dir / "proj-1.json").write_text(
+        json.dumps(
+            {
+                "projectResources": {
+                    "resources": [
+                        {"folderUri": ws_dir.resolve().as_uri()},
+                        {"folderUri": ws_sibling.resolve().as_uri()},
+                    ]
+                },
+                "permissionGrants": {
+                    "permissionGrants": [
+                        {"grant": "mcp(demo/safe_tool)", "decision": "allow"},
+                        {"grant": "mcp(demo/ask_tool)", "decision": "ask"},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ag_cfg = ag_cfg_dir / "config.json"
+    ag_cfg.write_text(
+        json.dumps(
+            {
+                "userSettings": {
+                    "permissionPreset": "AGENT_PERMISSION_PRESET_AUTO",
+                    "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO",
+                    "nonWorkspaceFileAccessPolicy": "AGENT_SETTING_POLICY_ASK",
+                    "enableTerminalSandbox": True,
+                    "globalPermissionGrants": {
+                        "allow": ["mcp(demo/ask_tool)"],
+                        "deny": ["mcp(demo/blocked)"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("AI_CONNECTOR_ANTIGRAVITY_CONFIG", str(ag_cfg))
+    # 模拟 Antigravity 运行全局 hooks.json 时将进程 cwd 设为 ~/.gemini/config
+    monkeypatch.chdir(ag_cfg_dir)
+
+    forwarded: list[dict] = []
+
+    def _fake_forward(**kwargs):
+        forwarded.append(kwargs)
+        return {"decision": "allow", "permissionOverrides": [kwargs["permission_grant"]]}
+
+    monkeypatch.setattr(hook_mod, "_forward_permission_prompt_to_gateway", _fake_forward)
+
+    base_stdin = {
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-123",
+        "workspacePaths": [str(ws_dir)],
+        "cwd": str(ws_dir),
+    }
+
+    # 1. 工作区内相对路径（即使进程 cwd 为 ~/.gemini/config）应直接放行
+    assert hook_mod._handle_permission_prompt_pre_tool_use(
+        base_stdin,
+        tool_name="edit_file",
+        tool_input={"Path": "notes.md"},
+        config_path=tmp_config_path,
+        timeout_override=5,
+    ) == {"decision": "allow"}
+    assert len(forwarded) == 0
+
+    # 2. 同项目绑定的另一个目录（ws_sibling）写入也应直接放行
+    assert hook_mod._handle_permission_prompt_pre_tool_use(
+        base_stdin,
+        tool_name="edit_file",
+        tool_input={"Path": str(ws_sibling / "lib.py")},
+        config_path=tmp_config_path,
+        timeout_override=5,
+    ) == {"decision": "allow"}
+    assert len(forwarded) == 0
+
+    # 3. 内置技能与当前对话产物目录只读直接放行
+    for target in (builtin_skill, brain_out):
+        assert hook_mod._handle_permission_prompt_pre_tool_use(
+            base_stdin,
+            tool_name="read_file",
+            tool_input={"Path": str(target)},
+            config_path=tmp_config_path,
+            timeout_override=5,
+        ) == {"decision": "allow"}
+    assert len(forwarded) == 0
+
+    # 4. V2 AUTO 预设下普通工作区外只读直接放行；但写工作区外或读敏感 .env 必须转发确认
+    assert hook_mod._handle_permission_prompt_pre_tool_use(
+        base_stdin,
+        tool_name="read_file",
+        tool_input={"Path": str(outside_doc)},
+        config_path=tmp_config_path,
+        timeout_override=5,
+    ) == {"decision": "allow"}
+    assert len(forwarded) == 0
+
+    hook_mod._handle_permission_prompt_pre_tool_use(
+        base_stdin,
+        tool_name="read_file",
+        tool_input={"Path": str(outside_env)},
+        config_path=tmp_config_path,
+        timeout_override=5,
+    )
+    assert len(forwarded) == 1
+
+    hook_mod._handle_permission_prompt_pre_tool_use(
+        base_stdin,
+        tool_name="write_file",
+        tool_input={"Path": str(outside_doc)},
+        config_path=tmp_config_path,
+        timeout_override=5,
+    )
+    assert len(forwarded) == 2
+
+    # 5. 内置技能目录写操作绝不能因为只读白名单而放行
+    hook_mod._handle_permission_prompt_pre_tool_use(
+        base_stdin,
+        tool_name="write_file",
+        tool_input={"Path": str(builtin_skill)},
+        config_path=tmp_config_path,
+        timeout_override=5,
+    )
+    assert len(forwarded) == 3
+
+    # 6. 项目 V2 列表格式 grant + Deny > Ask > Allow 优先级
+    assert hook_mod._handle_permission_prompt_pre_tool_use(
+        base_stdin,
+        tool_name="call_mcp_tool",
+        tool_input={"ServerName": "demo", "ToolName": "safe_tool"},
+        config_path=tmp_config_path,
+        timeout_override=5,
+    ) == {"decision": "allow"}
+    assert len(forwarded) == 3
+
+    # demo/ask_tool 同时在全局 allow 与项目 ask 中 -> Ask 优先于 Allow，必须转发确认
+    hook_mod._handle_permission_prompt_pre_tool_use(
+        base_stdin,
+        tool_name="call_mcp_tool",
+        tool_input={"ServerName": "demo", "ToolName": "ask_tool"},
+        config_path=tmp_config_path,
+        timeout_override=5,
+    )
+    assert len(forwarded) == 4
+
+    res_deny = hook_mod._handle_permission_prompt_pre_tool_use(
+        base_stdin,
+        tool_name="call_mcp_tool",
+        tool_input={"ServerName": "demo", "ToolName": "blocked"},
+        config_path=tmp_config_path,
+        timeout_override=5,
+    )
+    assert res_deny["decision"] == "deny"
+
+    # 7. TURBO 预设下工作区外写入直接自动放行
+    ag_cfg.write_text(
+        json.dumps(
+            {
+                "userSettings": {
+                    "permissionPreset": "AGENT_PERMISSION_PRESET_TURBO",
+                    "nonWorkspaceFileAccessPolicy": "AGENT_SETTING_POLICY_ASK",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert hook_mod._handle_permission_prompt_pre_tool_use(
+        base_stdin,
+        tool_name="write_file",
+        tool_input={"Path": str(outside_doc)},
+        config_path=tmp_config_path,
+        timeout_override=5,
+    ) == {"decision": "allow"}
+    assert len(forwarded) == 4
+
+
+def test_permission_prompt_mode_run_command_false_positive_guards(
+    tmp_config_path: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """验证引号/here-string 不误报、工作区真子目录安全清理放行、工作区外/变量删除仍拦及电脑端文案。"""
+    import importlib.util
+
+    hook_script = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "ai_connector"
+        / "antigravity"
+        / "antigravity_hook.py"
+    )
+    spec = importlib.util.spec_from_file_location("_ag_hook_cmd_guard", hook_script)
+    assert spec is not None and spec.loader is not None
+    hook_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook_mod)
+
+    ws_dir = tmp_path / "ws_game"
+    (ws_dir / "tools" / "tmp_repo").mkdir(parents=True)
+    outside_dir = tmp_path / "outside_app"
+    outside_dir.mkdir(parents=True)
+
+    ag_cfg = tmp_path / "ag_cfg_cmd" / "config.json"
+    ag_cfg.parent.mkdir(parents=True)
+    ag_cfg.write_text(
+        json.dumps(
+            {
+                "userSettings": {
+                    "permissionPreset": "AGENT_PERMISSION_PRESET_AUTO",
+                    "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO",
+                    "enableTerminalSandbox": True,
+                    "globalPermissionGrants": {
+                        "allow": ["command(regex:^docker\\s+ps\\b)", "command(git status)"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AI_CONNECTOR_ANTIGRAVITY_CONFIG", str(ag_cfg))
+
+    forwarded: list[str] = []
+
+    def _fake_forward(**kwargs):
+        forwarded.append(kwargs["permission_grant"])
+        return {"decision": "allow", "permissionOverrides": [kwargs["permission_grant"]]}
+
+    monkeypatch.setattr(hook_mod, "_forward_permission_prompt_to_gateway", _fake_forward)
+
+    base_stdin = {
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-cmd-guard",
+        "workspacePaths": [str(ws_dir)],
+        "cwd": str(ws_dir),
+    }
+
+    # 1. 引号和 PowerShell here-string 内含 "rm -rf" / "git push" 不应误报
+    for safe_cmd in (
+        'python -c "assert \'rm -rf /tmp/x\' in data"',
+        'git commit -m "fix git push prompt bug"',
+        "@'\nassert 'rm -rf /tmp/x'\n'@ | python -",
+    ):
+        assert hook_mod._handle_permission_prompt_pre_tool_use(
+            base_stdin,
+            tool_name="run_command",
+            tool_input={"CommandLine": safe_cmd},
+            config_path=tmp_config_path,
+            timeout_override=5,
+        ) == {"decision": "allow"}
+    assert len(forwarded) == 0
+
+    # 2. 工作区真子目录内的显式静态 Remove-Item -Recurse 自动放行
+    in_ws_clean = f'Remove-Item -Recurse -Force "{ws_dir / "tools" / "tmp_repo"}" -ErrorAction SilentlyContinue'
+    assert hook_mod._handle_permission_prompt_pre_tool_use(
+        base_stdin,
+        tool_name="run_command",
+        tool_input={"CommandLine": in_ws_clean},
+        config_path=tmp_config_path,
+        timeout_override=5,
+    ) == {"decision": "allow"}
+    assert len(forwarded) == 0
+
+    # 3. 工作区外路径、工作区根目录本身、变量路径、真 git push、BypassSandbox 必须拦截转发
+    for risky_cmd, extra in (
+        (f'Remove-Item -Recurse -Force "{outside_dir}"', {}),
+        (f'Remove-Item -Recurse -Force "{ws_dir}"', {}),
+        ("Remove-Item -Recurse -Force $repoTmp", {}),
+        ("git push origin main", {}),
+        ("python -V", {"BypassSandbox": True}),
+    ):
+        before = len(forwarded)
+        hook_mod._handle_permission_prompt_pre_tool_use(
+            base_stdin,
+            tool_name="run_command",
+            tool_input={"CommandLine": risky_cmd, **extra},
+            config_path=tmp_config_path,
+            timeout_override=5,
+        )
+        assert len(forwarded) == before + 1, f"应当拦截高危命令: {risky_cmd!r}"
+
+    # 4. 正则与前缀 command(...) 授权规则在非自动模式下也自动放行
+    ag_cfg.write_text(
+        json.dumps(
+            {
+                "userSettings": {
+                    "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_OFF",
+                    "enableTerminalSandbox": False,
+                    "globalPermissionGrants": {
+                        "allow": ["command(regex:^docker\\s+ps\\b)", "command(git status)"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    before = len(forwarded)
+    for granted_cmd in ("docker ps -a", "git status --short"):
+        assert hook_mod._handle_permission_prompt_pre_tool_use(
+            base_stdin,
+            tool_name="run_command",
+            tool_input={"CommandLine": granted_cmd},
+            config_path=tmp_config_path,
+            timeout_override=5,
+        ) == {"decision": "allow"}
+    assert len(forwarded) == before
+
+    # 5. 电脑端（human_cli）回答 ask_question 时，回传文案准确标注“电脑端”
+    monkeypatch.setattr(
+        hook_mod,
+        "_post_ipc_json",
+        lambda ipc, path, payload, timeout: {
+            "behavior": "allow",
+            "reason_code": "human_approved",
+            "decided_by": "human_cli",
+            "selected_option": "方案 A",
+            "fail_closed_triggered": False,
+        },
+    )
+    monkeypatch.setattr(hook_mod, "_maybe_sync_desktop_endpoint", lambda ipc: None)
+    ans = hook_mod._handle_ask_question_pre_tool_use(
+        base_stdin,
+        tool_input={"questions": [{"question": "选哪个？", "options": ["方案 A", "方案 B"]}]},
+        config_path=tmp_config_path,
+        timeout_override=5,
+    )
+    assert ans["decision"] == "deny"
+    assert "用户已在电脑端回答了此问题：方案 A" in ans["reason"]

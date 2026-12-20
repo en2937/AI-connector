@@ -23,6 +23,11 @@ from ai_connector.gateway.agent_registry import AgentRegistry
 from ai_connector.gateway.agent_task_manager import AgentTaskManager
 from ai_connector.gateway.agent_worker import MockAgentWorker
 from ai_connector.gateway.approval_engine import ApprovalEngine
+from ai_connector.gateway.desktop_prompt import (
+    DesktopPromptPresenter,
+    SubprocessDesktopPromptPresenter,
+    is_desktop_gui_available,
+)
 from ai_connector.codex.codex_adapter import CodexAppServerAdapter
 from ai_connector.antigravity.desktop_bridge import (
     AntigravityDesktopClient,
@@ -59,6 +64,7 @@ class CoreGatewayDaemon:
         auth_token: str | None = None,
         channel_mode: str = "auto",
         task_launcher: AgentLauncher | None = None,
+        desktop_presenter: DesktopPromptPresenter | None = None,
     ) -> None:
         self._config = config
         self._storage = SQLiteStorage(config.gateway.db_path)
@@ -76,12 +82,20 @@ class CoreGatewayDaemon:
         self._desktop_bridge_registry = DesktopBridgeRegistry(
             default_app_data_dir=config.remote_launch.desktop_app_data_dir,
         )
+        if desktop_presenter is not None:
+            self._desktop_presenter: DesktopPromptPresenter | None = desktop_presenter
+        elif config.approval.desktop_prompt_enabled and is_desktop_gui_available():
+            self._desktop_presenter = SubprocessDesktopPromptPresenter()
+        else:
+            self._desktop_presenter = None
+
         self._approval_engine = ApprovalEngine(
             storage=self._storage,
             risk_engine=self._risk_engine,
             info_generator=self._info_generator,
             approval_config=config.approval,
             channel=self._channel,
+            desktop_presenter=self._desktop_presenter,
         )
         self._workspace_registry = WorkspaceRegistry(
             workspace_base_dir=config.remote_launch.workspace_base_dir,
@@ -328,6 +342,7 @@ class CoreGatewayDaemon:
             "tts_enabled": False,
             "tts_language": "zh-CN",
             "remote_forward_delay_seconds": self._config.approval.remote_forward_delay_seconds,
+            "desktop_prompt_enabled": self._desktop_presenter is not None,
             "pending_approvals": self._approval_engine.pending_count(),
             "remote_launch_enabled": self._config.remote_launch.enabled,
             "remote_launcher": self._config.remote_launch.launcher,
@@ -373,6 +388,11 @@ class CoreGatewayDaemon:
         self._agent_task_manager.set_pulls_stopping(False)
         # 幂等同步声明式 Agent 注册表（配置是唯一权威来源）
         self._agent_task_manager.bootstrap()
+
+        if self._desktop_presenter is not None:
+            self._desktop_presenter.set_decision_handler(
+                self._approval_engine.handle_desktop_prompt_decision
+            )
 
         if self._channel is not None:
             handlers = ChannelHandlers(
@@ -442,6 +462,11 @@ class CoreGatewayDaemon:
         try:
             self._ipc_server.shutdown()
         finally:
+            if self._desktop_presenter is not None:
+                try:
+                    self._desktop_presenter.stop()
+                except Exception:
+                    pass
             if self._channel is not None:
                 try:
                     self._channel.stop()

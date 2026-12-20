@@ -90,6 +90,13 @@ class ApprovalConfig:
     default_timeout_seconds: int = 300
     fail_closed: bool = True
     remote_forward_delay_seconds: float = 0.0
+    desktop_prompt_enabled: bool = True
+    desktop_prompt_sources: tuple[str, ...] = (
+        "antigravity_hook",
+        "claude_code_hook",
+        "deepseek_harness_hook",
+        "mcp_server",
+    )
     l1_auto_allow_tools: tuple[str, ...] = (
         "Read",
         "Glob",
@@ -345,6 +352,10 @@ default_timeout_seconds = 300
 fail_closed = true
 # 可选防打扰延迟转发（秒）：大于 0 时若在倒计时内已由本机处理，则不再向飞书发卡打扰手机
 remote_forward_delay_seconds = 0.0
+# 是否在电脑桌面同步弹出轻量原生确认窗（与飞书卡片双端竞速显示，任一端操作后另一端自动关闭/刷新；无图形环境自动跳过）
+desktop_prompt_enabled = true
+# 允许弹出本机桌面确认窗的来源列表（默认排除 Codex 等桌面端原生已有 UI 的来源）
+desktop_prompt_sources = ["antigravity_hook", "claude_code_hook", "deepseek_harness_hook", "mcp_server"]
 l1_auto_allow_tools = ["Read", "Glob", "Grep", "LS", "View", "read_file", "view_file", "list_dir", "find_by_name", "grep_search"]
 l2_log_allow_tools = ["Write", "Edit", "MultiEdit", "write_file", "edit_file", "replace_file_content", "multi_replace_file_content"]
 l3_require_approval_tools = ["Bash", "run_command", "request_human_decision", "request_remote_decision", "slurm_submit"]
@@ -1098,6 +1109,12 @@ def _validate_and_build(raw: dict[str, Any], source_path: Path | None) -> AppCon
         )
 
     defaults_ap = ApprovalConfig()
+    desktop_prompt_enabled = _expect_bool(
+        ap_raw, "desktop_prompt_enabled", defaults_ap.desktop_prompt_enabled
+    )
+    desktop_prompt_sources = _expect_str_tuple(
+        ap_raw, "desktop_prompt_sources", defaults_ap.desktop_prompt_sources
+    )
     l3_bash_patterns = _expect_str_tuple(
         ap_raw, "l3_bash_patterns", defaults_ap.l3_bash_patterns
     )
@@ -1125,6 +1142,8 @@ def _validate_and_build(raw: dict[str, Any], source_path: Path | None) -> AppCon
         default_timeout_seconds=timeout_sec,
         fail_closed=True,
         remote_forward_delay_seconds=remote_forward_delay,
+        desktop_prompt_enabled=desktop_prompt_enabled,
+        desktop_prompt_sources=desktop_prompt_sources,
         l1_auto_allow_tools=_expect_str_tuple(
             ap_raw, "l1_auto_allow_tools", defaults_ap.l1_auto_allow_tools
         ),
@@ -1445,6 +1464,8 @@ def config_to_safe_dict(config: AppConfig) -> dict[str, Any]:
             "default_timeout_seconds": config.approval.default_timeout_seconds,
             "fail_closed": config.approval.fail_closed,
             "remote_forward_delay_seconds": config.approval.remote_forward_delay_seconds,
+            "desktop_prompt_enabled": config.approval.desktop_prompt_enabled,
+            "desktop_prompt_sources": list(config.approval.desktop_prompt_sources),
             "l1_auto_allow_tools": list(config.approval.l1_auto_allow_tools),
             "l2_log_allow_tools": list(config.approval.l2_log_allow_tools),
             "l3_require_approval_tools": list(config.approval.l3_require_approval_tools),

@@ -650,17 +650,21 @@ def _handle_ask_question_pre_tool_use(
             answer_text = instruction
         else:
             answer_text = "确认继续"
+        decided_by = str(decision.get("decided_by") or "").strip()
+        where_label = "电脑端" if decided_by == "human_cli" else "飞书远程"
         return {
             "decision": "deny",
             "reason": (
-                f"用户已在飞书远程回答了此问题：{answer_text}。"
+                f"用户已在{where_label}回答了此问题：{answer_text}。"
                 "请直接采纳该回复继续执行后续任务，无需再次调用 ask_question 重复询问。"
             ),
         }
 
     reason_code = str(decision.get("reason_code") or "human_denied")
     instruction = str(decision.get("instruction") or "").strip()
-    reason_parts = [f"用户在飞书取消了此人工确认 ({reason_code})"]
+    decided_by = str(decision.get("decided_by") or "").strip()
+    where_label = "电脑端" if decided_by == "human_cli" else "飞书"
+    reason_parts = [f"用户在{where_label}取消了此人工确认 ({reason_code})"]
     if instruction:
         reason_parts.append(f"用户说明：{instruction}")
     return {"decision": "deny", "reason": "；".join(reason_parts)}
@@ -676,6 +680,25 @@ _PERMISSION_FILE_WRITE_TOOLS = frozenset(
     }
 )
 _PERMISSION_FILE_TOOLS = _PERMISSION_FILE_READ_TOOLS | _PERMISSION_FILE_WRITE_TOOLS
+_SENSITIVE_DIR_NAMES = frozenset({".ssh", ".aws", ".gnupg", ".kube"})
+_SENSITIVE_FILE_NAMES = frozenset(
+    {
+        ".env",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "gateway.token",
+        "state.db",
+        ".credentials.yaml",
+        "credentials.json",
+    }
+)
+_SENSITIVE_FILE_EXTS = frozenset({".pem", ".key", ".p12", ".pfx", ".kdbx"})
+_SENSITIVE_FILE_PREFIXES = (".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+_BUILTIN_RECURSIVE_DELETE_PATTERNS = (
+    r"(?:^|[;&|\r\n])\s*rm\s+(?:-[A-Za-z]*r[A-Za-z]*f|-[A-Za-z]*f[A-Za-z]*r)\b",
+    r"(?:^|[;&|\r\n])\s*Remove-Item\b[^\r\n;&|]*-Recurse\b",
+)
 _BUILTIN_HIGH_RISK_CMD_PATTERNS = (
     r"rm\s+-rf",
     r"git\s+push",
@@ -688,6 +711,12 @@ _BUILTIN_HIGH_RISK_CMD_PATTERNS = (
     r"irm\s+.*\|\s*iex",
     r"Remove-Item\s+.*-Recurse",
 )
+_PS_HERESTRING_RE = re.compile(r"@(['\"])\r?\n.*?\r?\n\1@", re.DOTALL)
+_BASH_HEREDOC_RE = re.compile(
+    r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?[^\r\n]*\r?\n.*?\r?\n\s*\1(?=\s*(?:\r?\n|$))",
+    re.DOTALL,
+)
+_SAFE_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
 def _unwrap_arg_str(val: Any) -> str:
@@ -705,25 +734,62 @@ def _unwrap_arg_str(val: Any) -> str:
     return text
 
 
-def _normalize_grant_path(raw_path: str) -> str:
+def _get_agent_base_dir(stdin_data: dict[str, Any]) -> Path | None:
+    """获取 Agent 工具调用的基准工作目录（优先 stdin.cwd，绝不误用 Hook 进程 cwd）。"""
+    cwd_raw = stdin_data.get("cwd")
+    if isinstance(cwd_raw, str) and cwd_raw.strip():
+        try:
+            return Path(cwd_raw.strip()).expanduser().resolve()
+        except OSError:
+            pass
+    ws_paths = stdin_data.get("workspacePaths")
+    if isinstance(ws_paths, list):
+        for item in ws_paths:
+            if isinstance(item, str) and item.strip():
+                try:
+                    return Path(item.strip()).expanduser().resolve()
+                except OSError:
+                    continue
+    return None
+
+
+def _resolve_tool_path(raw_path: str, *, base_dir: Path | None = None) -> Path | None:
+    """解析工具传入的文件路径，相对路径按 Agent 工作目录展开而非 Hook 进程目录。"""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return None
+    cand = Path(cleaned).expanduser()
+    if not cand.is_absolute() and base_dir is not None:
+        cand = base_dir / cand
+    try:
+        return cand.resolve()
+    except OSError:
+        return cand
+
+
+def _normalize_grant_path(raw_path: str, *, base_dir: Path | None = None) -> str:
     """规范化本地文件路径为用于 Antigravity 权限匹配的正斜杠字符串。"""
     cleaned = raw_path.strip()
     if not cleaned:
         return ""
-    try:
-        resolved = Path(cleaned).expanduser().resolve()
-        return str(resolved).replace("\\", "/")
-    except OSError:
+    resolved = _resolve_tool_path(cleaned, base_dir=base_dir)
+    if resolved is None:
         return str(Path(cleaned).expanduser()).replace("\\", "/")
+    return str(resolved).replace("\\", "/")
 
 
-def _path_is_within_roots(target_path: str, roots: Sequence[Path]) -> bool:
-    """判断目标文件路径是否落在工作区或产物根目录之内。"""
+def _path_is_within_roots(
+    target_path: str,
+    roots: Sequence[Path],
+    *,
+    base_dir: Path | None = None,
+    strict_subdir: bool = False,
+) -> bool:
+    """判断目标文件路径是否落在指定根目录列表之内。"""
     if not target_path or not roots:
         return False
-    try:
-        cand = Path(target_path).expanduser().resolve()
-    except OSError:
+    cand = _resolve_tool_path(target_path, base_dir=base_dir)
+    if cand is None:
         return False
     for root in roots:
         try:
@@ -733,12 +799,113 @@ def _path_is_within_roots(target_path: str, roots: Sequence[Path]) -> bool:
         if os.name == "nt":
             cand_norm = os.path.normcase(str(cand))
             root_norm = os.path.normcase(str(resolved_root))
-            if cand_norm == root_norm or cand_norm.startswith(root_norm.rstrip("\\/") + os.sep):
+            if cand_norm == root_norm:
+                if not strict_subdir:
+                    return True
+            elif cand_norm.startswith(root_norm.rstrip("\\/") + os.sep):
                 return True
         else:
-            if cand == resolved_root or cand.is_relative_to(resolved_root):
+            if cand == resolved_root:
+                if not strict_subdir:
+                    return True
+            elif cand.is_relative_to(resolved_root):
                 return True
     return False
+
+
+def _collect_read_only_allowed_roots(stdin_data: dict[str, Any]) -> list[Path]:
+    """收集 Antigravity 自动放行只读的系统技能、配置、MCP 与当前对话产物目录。"""
+    home = Path.home()
+    raw_candidates: list[Path] = [
+        home / ".gemini" / "antigravity" / "builtin",
+        home / ".gemini" / "antigravity" / "mcp",
+        home / ".gemini" / "config" / "skills",
+        home / ".gemini" / "config" / "rules",
+        home / ".gemini" / "config" / "plugins",
+        home / ".agents" / "skills",
+        home / ".codex" / "skills",
+    ]
+    conv_id = str(stdin_data.get("conversationId") or "").strip()
+    if conv_id and _SAFE_CONVERSATION_ID_RE.match(conv_id):
+        raw_candidates.append(home / ".gemini" / "antigravity" / "brain" / conv_id)
+
+    roots: list[Path] = []
+    for cand in raw_candidates:
+        try:
+            resolved = cand.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def _is_sensitive_file_path(resolved_path: Path) -> bool:
+    """判断目标路径是否命中密钥、凭据、环境变量等高敏感文件（即使在 AUTO 模式下也需确认）。"""
+    name_lower = resolved_path.name.lower()
+    if name_lower in _SENSITIVE_FILE_NAMES:
+        return True
+    if any(name_lower.startswith(prefix) for prefix in _SENSITIVE_FILE_PREFIXES):
+        return True
+    if resolved_path.suffix.lower() in _SENSITIVE_FILE_EXTS:
+        return True
+    parts_lower = {part.lower() for part in resolved_path.parts}
+    if parts_lower & _SENSITIVE_DIR_NAMES:
+        return True
+    return False
+
+
+def _ingest_permission_grants_container(
+    container: Any,
+    *,
+    allow_grants: set[str],
+    deny_grants: set[str],
+    ask_grants: set[str],
+) -> None:
+    """兼容 V1 字典与 V2 嵌套/列表格式的 Antigravity permissionGrants 解析。"""
+    if isinstance(container, dict):
+        for g in container.get("allow") or []:
+            if isinstance(g, str) and g.strip():
+                allow_grants.add(g.strip())
+        for g in container.get("deny") or []:
+            if isinstance(g, str) and g.strip():
+                deny_grants.add(g.strip())
+        for g in container.get("ask") or []:
+            if isinstance(g, str) and g.strip():
+                ask_grants.add(g.strip())
+        nested = container.get("permissionGrants")
+        if nested is not None and nested is not container:
+            _ingest_permission_grants_container(
+                nested,
+                allow_grants=allow_grants,
+                deny_grants=deny_grants,
+                ask_grants=ask_grants,
+            )
+    elif isinstance(container, list):
+        for item in container:
+            if isinstance(item, str) and item.strip():
+                allow_grants.add(item.strip())
+            elif isinstance(item, dict):
+                rule = (
+                    item.get("grant")
+                    or item.get("rule")
+                    or item.get("pattern")
+                    or item.get("permission")
+                )
+                if not isinstance(rule, str) or not rule.strip():
+                    continue
+                decision = str(
+                    item.get("decision")
+                    or item.get("policy")
+                    or item.get("action")
+                    or "allow"
+                ).strip().lower()
+                if "deny" in decision:
+                    deny_grants.add(rule.strip())
+                elif "ask" in decision:
+                    ask_grants.add(rule.strip())
+                else:
+                    allow_grants.add(rule.strip())
 
 
 def _load_antigravity_permission_state(
@@ -754,8 +921,12 @@ def _load_antigravity_permission_state(
 
     allow_grants: set[str] = set()
     deny_grants: set[str] = set()
+    ask_grants: set[str] = set()
     non_workspace_policy = "AGENT_SETTING_POLICY_ASK"
     auto_execution_policy = "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO"
+    permission_preset = ""
+    enable_terminal_sandbox = False
+    project_roots: list[Path] = []
 
     if cfg_path.is_file():
         try:
@@ -771,14 +942,25 @@ def _load_antigravity_permission_state(
                 aep = user_settings.get("autoExecutionPolicy")
                 if isinstance(aep, str) and aep.strip():
                     auto_execution_policy = aep.strip()
-                global_grants = user_settings.get("globalPermissionGrants")
-                if isinstance(global_grants, dict):
-                    for g in global_grants.get("allow") or []:
-                        if isinstance(g, str) and g.strip():
-                            allow_grants.add(g.strip())
-                    for g in global_grants.get("deny") or []:
-                        if isinstance(g, str) and g.strip():
-                            deny_grants.add(g.strip())
+                preset = user_settings.get("permissionPreset")
+                if isinstance(preset, str) and preset.strip():
+                    permission_preset = preset.strip()
+                if isinstance(user_settings.get("enableTerminalSandbox"), bool):
+                    enable_terminal_sandbox = bool(user_settings["enableTerminalSandbox"])
+                _ingest_permission_grants_container(
+                    user_settings.get("globalPermissionGrants"),
+                    allow_grants=allow_grants,
+                    deny_grants=deny_grants,
+                    ask_grants=ask_grants,
+                )
+                for cmd_rule in user_settings.get("commandAllowlist") or []:
+                    if isinstance(cmd_rule, str) and cmd_rule.strip():
+                        val = cmd_rule.strip()
+                        allow_grants.add(val if val.startswith("command(") else f"command({val})")
+                for cmd_rule in user_settings.get("commandDenylist") or []:
+                    if isinstance(cmd_rule, str) and cmd_rule.strip():
+                        val = cmd_rule.strip()
+                        deny_grants.add(val if val.startswith("command(") else f"command({val})")
 
     # 匹配当前工作区对应的 projects/*.json 项目级权限
     projects_dir = cfg_path.parent / "projects"
@@ -809,7 +991,7 @@ def _load_antigravity_permission_state(
             resources = (pdata.get("projectResources") or {}).get("resources")
             if not isinstance(resources, list):
                 continue
-            matched = False
+            proj_folder_paths: list[Path] = []
             for res in resources:
                 if not isinstance(res, dict):
                     continue
@@ -818,18 +1000,25 @@ def _load_antigravity_permission_state(
                     uri = sub.get("folderUri") if isinstance(sub, dict) else None
                     if uri:
                         p = _resolve_markdown_target_path(str(uri), allowed_roots=())
-                        if p is not None and _path_is_within_roots(str(p), ws_roots):
-                            matched = True
-                            break
+                        if p is not None and p not in proj_folder_paths:
+                            proj_folder_paths.append(p)
                 uri_top = res.get("folderUri")
-                if not matched and isinstance(uri_top, str) and uri_top.strip():
+                if isinstance(uri_top, str) and uri_top.strip():
                     p = _resolve_markdown_target_path(uri_top, allowed_roots=())
-                    if p is not None and _path_is_within_roots(str(p), ws_roots):
-                        matched = True
-                if matched:
-                    break
+                    if p is not None and p not in proj_folder_paths:
+                        proj_folder_paths.append(p)
+
+            matched = any(
+                _path_is_within_roots(str(p), ws_roots)
+                or any(_path_is_within_roots(str(ws), (p,)) for ws in ws_roots)
+                for p in proj_folder_paths
+            )
             if not matched:
                 continue
+
+            for p in proj_folder_paths:
+                if p not in project_roots:
+                    project_roots.append(p)
 
             proj_settings = pdata.get("settings")
             if isinstance(proj_settings, dict):
@@ -839,26 +1028,28 @@ def _load_antigravity_permission_state(
                 pnwp = proj_settings.get("nonWorkspaceFileAccessPolicy")
                 if isinstance(pnwp, str) and pnwp.strip():
                     non_workspace_policy = pnwp.strip()
+                ppreset = proj_settings.get("permissionPreset")
+                if isinstance(ppreset, str) and ppreset.strip():
+                    permission_preset = ppreset.strip()
+                if isinstance(proj_settings.get("enableTerminalSandbox"), bool):
+                    enable_terminal_sandbox = bool(proj_settings["enableTerminalSandbox"])
 
-            pg = pdata.get("permissionGrants")
-            if isinstance(pg, dict):
-                containers = [pg]
-                nested = pg.get("permissionGrants")
-                if isinstance(nested, dict):
-                    containers.append(nested)
-                for cont in containers:
-                    for g in cont.get("allow") or []:
-                        if isinstance(g, str) and g.strip():
-                            allow_grants.add(g.strip())
-                    for g in cont.get("deny") or []:
-                        if isinstance(g, str) and g.strip():
-                            deny_grants.add(g.strip())
+            _ingest_permission_grants_container(
+                pdata.get("permissionGrants"),
+                allow_grants=allow_grants,
+                deny_grants=deny_grants,
+                ask_grants=ask_grants,
+            )
 
     return {
         "allow_grants": allow_grants,
         "deny_grants": deny_grants,
+        "ask_grants": ask_grants,
         "non_workspace_policy": non_workspace_policy,
         "auto_execution_policy": auto_execution_policy,
+        "permission_preset": permission_preset,
+        "enable_terminal_sandbox": enable_terminal_sandbox,
+        "project_roots": project_roots,
     }
 
 
@@ -900,6 +1091,159 @@ def _match_file_grant(
         if target_cmp == pat_cmp or target_cmp.startswith(pat_prefix + "/"):
             return True
     return False
+
+
+def _match_command_grant(grants: set[str], cmd: str) -> bool:
+    """检查终端命令是否命中 Antigravity command(...) 授权/询问/拒绝规则。"""
+    cleaned = cmd.strip()
+    if not cleaned:
+        return False
+    norm_cmd = _WHITESPACE_RE.sub(" ", cleaned)
+    for entry in grants:
+        if not entry.startswith("command(") or not entry.endswith(")"):
+            continue
+        inner = entry[len("command(") : -1].strip()
+        if not inner:
+            continue
+        if inner == "*":
+            return True
+        if inner.startswith("regex:"):
+            pattern = inner[len("regex:") :].strip()
+            if pattern:
+                try:
+                    if re.search(pattern, cleaned, re.IGNORECASE | re.DOTALL):
+                        return True
+                except re.error:
+                    continue
+            continue
+        if cleaned == inner or norm_cmd == _WHITESPACE_RE.sub(" ", inner):
+            return True
+        norm_inner = _WHITESPACE_RE.sub(" ", inner)
+        if norm_cmd.startswith(norm_inner) and len(norm_cmd) > len(norm_inner):
+            if norm_cmd[len(norm_inner)].isspace():
+                return True
+    return False
+
+
+def _strip_quoted_and_heredoc_segments(cmd: str) -> str:
+    """剥离 here-string、heredoc 与引号内文本，仅保留顶层可执行命令骨架以防测试字符串误报。"""
+    text = _PS_HERESTRING_RE.sub(" ", cmd)
+    text = _BASH_HEREDOC_RE.sub(" ", text)
+    out: list[str] = []
+    in_quote: str | None = None
+    escaped = False
+    for ch in text:
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_quote == '"':
+                escaped = True
+                continue
+            if ch == in_quote:
+                in_quote = None
+                out.append(" ")
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            out.append(" ")
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _extract_recursive_delete_targets(cmd: str) -> list[str] | None:
+    """提取简单递归删除语句的目标路径列表；无法安全静态解析时返回 None。"""
+    text = _PS_HERESTRING_RE.sub(" ", cmd)
+    text = _BASH_HEREDOC_RE.sub(" ", text)
+    statements = re.split(r"[;\r\n|&]+", text)
+    targets: list[str] = []
+    saw_delete = False
+    for stmt in statements:
+        s = stmt.strip()
+        if not s:
+            continue
+        if re.match(r"^Remove-Item\b", s, re.IGNORECASE) and re.search(
+            r"-Recurse\b", s, re.IGNORECASE
+        ):
+            saw_delete = True
+            tokens = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', s)[1:]
+            skip_next = False
+            stmt_paths: list[str] = []
+            for tok in tokens:
+                if skip_next:
+                    skip_next = False
+                    continue
+                low = tok.lower()
+                if low in {"-path", "-literalpath"}:
+                    continue
+                if low in {"-erroraction", "-ea", "-include", "-exclude", "-filter"}:
+                    skip_next = True
+                    continue
+                if tok.startswith("-"):
+                    continue
+                unquoted = (
+                    tok[1:-1]
+                    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"')
+                    else tok
+                )
+                stmt_paths.append(unquoted)
+            if not stmt_paths:
+                return None
+            targets.extend(stmt_paths)
+        elif re.match(
+            r"^rm\s+(?:-[A-Za-z]*r[A-Za-z]*f|-[A-Za-z]*f[A-Za-z]*r)\b",
+            s,
+            re.IGNORECASE,
+        ):
+            saw_delete = True
+            tokens = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', s)[1:]
+            stmt_paths = []
+            for tok in tokens:
+                if tok.startswith("-"):
+                    continue
+                unquoted = (
+                    tok[1:-1]
+                    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"')
+                    else tok
+                )
+                stmt_paths.append(unquoted)
+            if not stmt_paths:
+                return None
+            targets.extend(stmt_paths)
+    if not saw_delete:
+        return None
+    return targets
+
+
+def _is_safe_in_workspace_recursive_delete(
+    cmd: str,
+    *,
+    allowed_roots: Sequence[Path],
+    base_dir: Path | None,
+) -> bool:
+    """判断递归删除命令的目标是否全部为当前工作区内的显式静态真子目录。"""
+    if not allowed_roots:
+        return False
+    targets = _extract_recursive_delete_targets(cmd)
+    if not targets:
+        return False
+    for raw in targets:
+        cleaned = raw.strip()
+        if not cleaned:
+            return False
+        if any(ch in cleaned for ch in ("$", "*", "?", "`", "~")):
+            return False
+        if cleaned in {".", "..", "/", "\\"}:
+            return False
+        if not _path_is_within_roots(
+            cleaned,
+            allowed_roots,
+            base_dir=base_dir,
+            strict_subdir=True,
+        ):
+            return False
+    return True
 
 
 def _forward_permission_prompt_to_gateway(
@@ -977,7 +1321,9 @@ def _forward_permission_prompt_to_gateway(
         return out
 
     instruction = decision.get("instruction")
-    reason_parts = [f"用户在飞书拒绝了此权限请求 ({reason_code})"]
+    decided_by = str(decision.get("decided_by") or "").strip()
+    where_label = "电脑端" if decided_by == "human_cli" else "飞书"
+    reason_parts = [f"用户在{where_label}拒绝了此权限请求 ({reason_code})"]
     if isinstance(instruction, str) and instruction.strip():
         reason_parts.append(f"用户说明：{instruction.strip()}")
     return {"decision": "deny", "reason": "；".join(reason_parts)}
@@ -991,12 +1337,25 @@ def _handle_permission_prompt_pre_tool_use(
     config_path: Path | None,
     timeout_override: float | None,
 ) -> dict[str, Any]:
-    """仅拦截会触发 Antigravity 本地权限弹窗的操作并转发飞书，已授权/工作区内日常操作直接放行。"""
+    """仅拦截会触发 Antigravity 本地权限弹窗的操作并转发双端确认，电脑自动放行的操作直接放行。"""
     perm_state = _load_antigravity_permission_state(stdin_data)
     allow_grants: set[str] = perm_state["allow_grants"]
     deny_grants: set[str] = perm_state["deny_grants"]
+    ask_grants: set[str] = perm_state["ask_grants"]
     non_ws_policy: str = perm_state["non_workspace_policy"]
     auto_exec_policy: str = perm_state["auto_execution_policy"]
+    preset_upper: str = str(perm_state.get("permission_preset") or "").upper()
+    sandbox_enabled: bool = bool(perm_state.get("enable_terminal_sandbox"))
+    project_roots: list[Path] = list(perm_state.get("project_roots") or [])
+    base_dir = _get_agent_base_dir(stdin_data)
+
+    is_turbo_preset = "TURBO" in preset_upper
+    is_auto_preset = "AUTO" in preset_upper and not is_turbo_preset
+
+    write_allowed_roots = _collect_allowed_roots(stdin_data)
+    for pr in project_roots:
+        if pr not in write_allowed_roots:
+            write_allowed_roots.append(pr)
 
     if tool_name == "call_mcp_tool":
         server = _unwrap_arg_str(
@@ -1011,9 +1370,13 @@ def _handle_permission_prompt_pre_tool_use(
         )
         grant = f"mcp({server}/{mcp_tool})" if server and mcp_tool else ""
         if server and mcp_tool:
+            # 严格遵循 Deny > Ask > Allow
             if _match_mcp_grant(deny_grants, server, mcp_tool):
                 return {"decision": "deny", "reason": f"命中 Antigravity 禁止权限规则：{grant}"}
-            if _match_mcp_grant(allow_grants, server, mcp_tool):
+            explicit_ask = _match_mcp_grant(ask_grants, server, mcp_tool)
+            if not explicit_ask and (
+                is_turbo_preset or _match_mcp_grant(allow_grants, server, mcp_tool)
+            ):
                 return {"decision": "allow"}
 
         raw_args = tool_input.get("Arguments")
@@ -1051,19 +1414,11 @@ def _handle_permission_prompt_pre_tool_use(
         if not raw_path:
             return {"decision": "allow"}
 
-        allowed_roots = _collect_allowed_roots(stdin_data)
-        if _path_is_within_roots(raw_path, allowed_roots):
-            return {"decision": "allow"}
-
-        upper_nwp = non_ws_policy.upper()
-        if "ALLOW" in upper_nwp:
-            return {"decision": "allow"}
-        if "DENY" in upper_nwp:
-            return {"decision": "deny", "reason": "Antigravity 配置禁止访问工作区外文件"}
-
-        norm_path = _normalize_grant_path(raw_path)
-        if tool_name in _PERMISSION_FILE_READ_TOOLS:
-            aliases = ("read_file", "view_file")
+        is_read = tool_name in _PERMISSION_FILE_READ_TOOLS
+        norm_path = _normalize_grant_path(raw_path, base_dir=base_dir)
+        resolved_target = _resolve_tool_path(raw_path, base_dir=base_dir)
+        if is_read:
+            aliases: Sequence[str] = ("read_file", "view_file")
             grant_tool = "read_file"
             action_desc = "读取工作区外文件"
         else:
@@ -1077,10 +1432,36 @@ def _handle_permission_prompt_pre_tool_use(
             action_desc = "修改工作区外文件"
 
         grant = f"{grant_tool}({norm_path})"
+        # 1. 显式 Deny > Ask > Allow
         if _match_file_grant(deny_grants, aliases, norm_path):
             return {"decision": "deny", "reason": f"命中 Antigravity 禁止文件规则：{grant}"}
-        if _match_file_grant(allow_grants, aliases, norm_path):
-            return {"decision": "allow"}
+        explicit_ask = _match_file_grant(ask_grants, aliases, norm_path)
+
+        if not explicit_ask:
+            # 2. 工作区/同项目根目录/产物目录内直接自动放行
+            if _path_is_within_roots(raw_path, write_allowed_roots, base_dir=base_dir):
+                return {"decision": "allow"}
+            # 3. 只读访问内置技能/配置/MCP/对话产物目录，Antigravity 自动放行
+            if is_read and _path_is_within_roots(
+                raw_path,
+                _collect_read_only_allowed_roots(stdin_data),
+                base_dir=base_dir,
+            ):
+                return {"decision": "allow"}
+            # 4. 显式 Allow 规则或 Turbo 预设自动放行
+            if is_turbo_preset or _match_file_grant(allow_grants, aliases, norm_path):
+                return {"decision": "allow"}
+
+            upper_nwp = non_ws_policy.upper()
+            if "ALLOW" in upper_nwp:
+                return {"decision": "allow"}
+            if "DENY" in upper_nwp:
+                return {"decision": "deny", "reason": "Antigravity 配置禁止访问工作区外文件"}
+
+            # 5. V2 Auto 预设下，非敏感路径的只读操作电脑端自动放行，不打扰双端
+            if is_read and is_auto_preset:
+                if resolved_target is None or not _is_sensitive_file_path(resolved_target):
+                    return {"decision": "allow"}
 
         base_name = Path(norm_path).name or norm_path
         preview = (
@@ -1109,37 +1490,81 @@ def _handle_permission_prompt_pre_tool_use(
             return {"decision": "allow"}
 
         grant = f"command({cmd})"
-        if grant in deny_grants:
+        # 严格遵循 Deny > Ask > Allow
+        if _match_command_grant(deny_grants, cmd):
             return {"decision": "deny", "reason": f"命中 Antigravity 禁止命令规则：{grant}"}
-        if grant in allow_grants:
+        explicit_ask = _match_command_grant(ask_grants, cmd)
+        if not explicit_ask and (is_turbo_preset or _match_command_grant(allow_grants, cmd)):
             return {"decision": "allow"}
 
         upper_aep = auto_exec_policy.upper()
-        auto_allowed_mode = any(tok in upper_aep for tok in ("AUTO", "EAGER", "ALWAYS_ALLOW"))
-        unsafe_flag = (
-            tool_input.get("SafeToAutoRun") is False
-            or tool_input.get("BypassSandbox") is True
+        auto_allowed_mode = is_auto_preset or any(
+            tok in upper_aep for tok in ("AUTO", "EAGER", "ALWAYS_ALLOW")
+        )
+        bypass_sandbox = (
+            tool_input.get("BypassSandbox") is True
             or tool_input.get("disableSandbox") is True
         )
+        unsafe_flag = tool_input.get("SafeToAutoRun") is False or bypass_sandbox
+        # Request Review 模式下开启终端沙箱且未绕过沙箱时，常规命令也在沙箱内自动放行
+        sandbox_auto_allowed = (
+            sandbox_enabled
+            and not bypass_sandbox
+            and "OFF" not in upper_aep
+            and "NEVER" not in upper_aep
+            and "STRICT" not in upper_aep
+        )
 
-        # 检查是否命中高危命令正则（优先读取 config.toml 的 l3_bash_patterns）
+        # 仅对剥离引号与 here-string/heredoc 后的顶层命令骨架检测高危模式，防止测试字符串误报
+        cmd_skeleton = _strip_quoted_and_heredoc_segments(cmd)
         try:
             ipc_cfg = _load_ipc_target(config_path)
             cfg_patterns = ipc_cfg.get("l3_bash_patterns") or []
         except Exception:
             cfg_patterns = []
-        high_risk = False
+
+        matched_non_delete_risk = False
+        matched_delete_risk = False
+        delete_pat_set = {
+            r"rm\s+-rf",
+            r"Remove-Item\s+.*-Recurse",
+            *_BUILTIN_RECURSIVE_DELETE_PATTERNS,
+        }
         for pat in (*_BUILTIN_HIGH_RISK_CMD_PATTERNS, *cfg_patterns):
             if not isinstance(pat, str) or not pat:
                 continue
             try:
-                if re.search(pat, cmd, re.IGNORECASE):
-                    high_risk = True
-                    break
+                if re.search(pat, cmd_skeleton, re.IGNORECASE):
+                    if pat in delete_pat_set:
+                        matched_delete_risk = True
+                    else:
+                        matched_non_delete_risk = True
+                        break
             except re.error:
                 continue
 
-        if auto_allowed_mode and not unsafe_flag and not high_risk:
+        if matched_non_delete_risk:
+            high_risk = True
+        elif matched_delete_risk:
+            # 工作区真子目录内的显式静态清理在 AUTO 模式下自动放行，不误报打扰
+            high_risk = not (
+                auto_allowed_mode
+                and not unsafe_flag
+                and _is_safe_in_workspace_recursive_delete(
+                    cmd,
+                    allowed_roots=write_allowed_roots,
+                    base_dir=base_dir,
+                )
+            )
+        else:
+            high_risk = False
+
+        if (
+            not explicit_ask
+            and (auto_allowed_mode or sandbox_auto_allowed)
+            and not unsafe_flag
+            and not high_risk
+        ):
             return {"decision": "allow"}
 
         preview = (
