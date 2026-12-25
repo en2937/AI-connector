@@ -21,6 +21,7 @@ from ai_connector.gateway.daemon import CoreGatewayDaemon
 from ai_connector.gateway.server import LoopbackHTTPIPCServer
 from ai_connector.ipc_client import (
     IPCAuthError,
+    IPCClientError,
     IPCConnectionError,
     LocalIPCClient,
     build_fail_closed_decision,
@@ -539,3 +540,33 @@ def test_loopback_exclusive_bind_and_restart(tmp_config_path: Path) -> None:
         assert client.healthz()["status"] == "ok"
     finally:
         restarted.shutdown()
+
+
+def test_approval_options_location_and_denial_labels(tmp_config_path: Path) -> None:
+    """错位字段和纯拒绝预案不得入库，合法替代方案和问答选项仍可发卡。"""
+    _, channel, daemon = _make_daemon(tmp_config_path)
+    with daemon:
+        client = LocalIPCClient(host="127.0.0.1", port=daemon.ipc_port, auth_token=daemon.auth_token)
+        frame = {
+            "source": "antigravity_hook", "tool_name": "Bash",
+            "tool_input": {"command": "python train.py"},
+        }
+        for i, fields in enumerate((
+            {"options": ["拒绝执行"]},
+            {"options": ["预案一"], "context": {"options": ["预案二"]}},
+            {"context": {"options": ["只读检查", "拒绝执行（不运行）"]}},
+        )):
+            request_id = f"invalid-options-{i}"
+            with pytest.raises(IPCClientError, match="status=400"):
+                client.request_approval({**frame, "request_id": request_id, **fields}, wait=False)
+            assert daemon.storage.get_approval(request_id) is None
+        assert not channel.sent_approval_cards
+        for kind, label in (
+            ("tool_approval", "拒绝写入并改为只读检查"),
+            ("ask_question", "拒绝执行"),
+            ("task_followup", "取消"),
+        ):
+            context = {"interaction_kind": kind, "options": [label]}
+            result = client.request_approval({**frame, "context": context}, wait=False)
+            assert result["status"] == "pending"
+            assert channel.sent_approval_cards[-1].payload.card_payload.options == (label,)

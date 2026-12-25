@@ -327,7 +327,8 @@ class ApprovalEngine:
             normalized = trimmed
         label = "".join(ch for ch in normalized
                         if not ch.isspace() and not unicodedata.category(ch).startswith("P"))
-        return label in {"拒绝", "取消", "deny", "reject", "不同意", "不允许", "放弃", "暂不执行",
+        return label in {"拒绝执行", "拒絕執行", "取消执行", "取消執行",
+                         "拒绝", "取消", "deny", "reject", "不同意", "不允许", "放弃", "暂不执行",
                          "拒絕", "不允許", "放棄", "暫不執行", "cancel"}
 
     def submit_approval_request(
@@ -372,6 +373,9 @@ class ApprovalEngine:
             raise ValueError(f"timeout_seconds 必须为 1..86400 整数: {timeout_seconds!r}")
 
         cwd = context.get("cwd") if isinstance(context.get("cwd"), str) else None
+        # 仅 context.options 参与封签与发卡，拒绝错位或有歧义的预案。
+        if "options" in raw_request:
+            raise ValueError("审批预案必须放在 context.options 中")
         raw_options = context.get("options")
         options = (
             [str(item) for item in raw_options]
