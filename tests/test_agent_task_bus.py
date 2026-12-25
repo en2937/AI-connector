@@ -869,6 +869,7 @@ def test_mcp_existing_tools_inject_agent_id_into_events_artifacts_and_approvals(
     )
     with daemon:
         client = _client(daemon)
+        monkeypatch.chdir(ws)
         server = MCPStdioServer(
             client,
             in_stream=io.BytesIO(),

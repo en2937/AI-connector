@@ -15,8 +15,9 @@ from types import SimpleNamespace
 
 from ai_connector.channels.feishu import FeishuChannel, build_feishu_card_json
 from ai_connector.channels.mock_channel import MockChannel
-from ai_connector.config import SemanticConfig, ensure_config
+from ai_connector.config import AgentConfig, SemanticConfig, ensure_config
 from ai_connector.gateway import attachment_guard
+from ai_connector.gateway.agent_registry import AgentRegistry
 from ai_connector.gateway.attachment_guard import validate_attachments
 from ai_connector.gateway.daemon import CoreGatewayDaemon
 from ai_connector.gateway.info_generator import DualLayerInfoGenerator
@@ -247,11 +248,12 @@ def test_feishu_media_upload_send_and_card_img_component(tmp_path: Path) -> None
 
 
 def test_ipc_artifacts_endpoint_and_stop_auto_attachments_e2e(
-    tmp_config_path: Path, tmp_path: Path
+    tmp_config_path: Path, tmp_path: Path, monkeypatch
 ) -> None:
     """端到端验证 /v1/artifacts 主动发送与 Stop --wait-followup 自动附带回复产物闭环。"""
     ws = tmp_path / "project"
     ws.mkdir()
+    monkeypatch.chdir(ws)
     plot_png = ws / "chart.png"
     plot_png.write_bytes(b"\x89PNG\r\n\x1a\nchart")
     report_txt = ws / "hello.txt"
@@ -388,3 +390,94 @@ def test_ipc_artifacts_endpoint_and_stop_auto_attachments_e2e(
         out = json.loads(box["proc"].stdout.decode("utf-8"))
         assert out["decision"] == "continue"
         assert "导出 PDF 版本" in out["reason"]
+
+
+def test_attachment_guard_empty_roots_and_credentials(tmp_path: Path) -> None:
+    report = tmp_path / "report.txt"
+    report.write_text("ok", encoding="utf-8")
+    for roots in (None, [], [""], ["."], [report], [tmp_path / "missing"], ["bad\0path"]):
+        audit = validate_attachments([report], privacy_mode="strict", allowed_roots=roots)
+        assert not audit.accepted
+        assert audit.rejected[0].reason_code == "outside_allowed_root"
+    for name in (
+        ".dsh/.credentials.yaml", "credentials.yml", ".credentials.json", "auth.json",
+        ".codex/auth.json", ".claude/settings.json", ".gemini/config/config.json",
+        ".gemini/CONFIG/sidecars/example.json",
+    ):
+        audit = validate_attachments([tmp_path / name], privacy_mode="strict", allowed_roots=[tmp_path])
+        assert audit.rejected[0].reason_code == "sensitive_file_blocked"
+
+
+def test_gateway_limits_attachment_roots(tmp_config_path: Path, tmp_path: Path) -> None:
+    """网关以启用的工作区为上限，允许 Hook 的 Brain 产物。"""
+    ws = tmp_path / "project"
+    other = tmp_path / "other"
+    app = tmp_path / ".gemini" / "antigravity"
+    brain = app / "brain" / "conversation"
+    for folder in (ws, other, brain):
+        folder.mkdir(parents=True)
+        (folder / "plot.png").write_bytes(b"plot")
+    cfg, _ = ensure_config(tmp_config_path)
+    cfg = replace(
+        cfg,
+        gateway=replace(cfg.gateway, ipc_mode="tcp_loopback", tcp_port=0),
+        agents=(
+            AgentConfig("antigravity", "AG", workspace_roots=(ws,)),
+            AgentConfig("dsh", "DSH", workspace_roots=(other,)),
+            AgentConfig("disabled", "Disabled", enabled=False, workspace_roots=(tmp_path,)),
+        ),
+        remote_launch=replace(cfg.remote_launch, desktop_app_data_dir=app),
+    )
+    channel = MockChannel(initially_connected=True)
+    with CoreGatewayDaemon(cfg, channel=channel) as daemon:
+        ipc = LocalIPCClient(host="127.0.0.1", port=daemon.ipc_port, auth_token=daemon.auth_token)
+        for directory, fields in (
+            (ws, {}), (ws, {"allowed_roots": [str(tmp_path)]}),
+            (ws, {"agent_id": "unknown", "cwd": str(ws)}),
+            (ws, {"agent_id": "disabled", "cwd": str(ws)}),
+            (other, {"agent_id": "antigravity", "cwd": str(other)}),
+            (other, {"agent_id": "antigravity", "allowed_roots": [str(ws), str(other)]}),
+            (brain, {"source": "mcp_server", "cwd": str(brain)}),
+        ):
+            result = ipc.send_artifacts({"attachments": [str(directory / "plot.png")], **fields})
+            assert not result["sent"]
+            assert result["rejected"][0]["reason_code"] == "outside_allowed_root"
+        details = {"agent_id": "antigravity", "allowed_roots": [str(other)]}
+        attachments = [str(other / "plot.png")]
+        ipc.send_event({
+            "source": "mcp_server", "agent_id": "antigravity", "metadata": details,
+            "attachments": attachments, "voice_brief": "附件边界检查",
+        })
+        pending = ipc.request_approval({
+            "source": "antigravity_hook", "tool_name": "Bash",
+            "tool_input": {"command": "python train.py"},
+            "context": {**details, "attachments": attachments},
+        }, wait=False)
+        assert pending["status"] == "pending"
+        assert not channel.sent_event_cards[-1].payload.card_payload.embedded_images
+        assert not channel.sent_approval_cards[-1].payload.card_payload.embedded_images
+        assert not channel.sent_images
+        for directory, source in ((ws, "mcp_server"), (brain, "antigravity_hook")):
+            result = ipc.send_artifacts({
+                "attachments": ["plot.png"], "cwd": str(directory),
+                "source": source, "agent_id": "antigravity",
+            })
+            assert [item["name"] for item in result["sent"]] == ["plot.png"]
+        assert len(channel.sent_images) == 2
+
+
+def test_gateway_remote_and_default_workspace(tmp_config_path: Path, tmp_path: Path, monkeypatch) -> None:
+    """未配置 Agent 时，远程基目录和启动目录不能由请求覆盖。"""
+    local = tmp_path / "local"
+    remote = tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    monkeypatch.chdir(local)
+    cfg, _ = ensure_config(tmp_config_path)
+    for enabled, allowed, blocked in ((False, local, remote), (True, remote, local)):
+        config = replace(
+            cfg, remote_launch=replace(cfg.remote_launch, enabled=enabled, workspace_base_dir=remote),
+        )
+        registry = AgentRegistry(config)
+        assert registry.attachment_roots("", "mcp_server") == [allowed]
+        assert blocked not in registry.attachment_roots("antigravity", "mcp_server")

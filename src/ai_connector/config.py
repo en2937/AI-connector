@@ -134,10 +134,10 @@ class ApprovalConfig:
         r"scancel",
     )
     l1_bash_patterns: tuple[str, ...] = (
-        r"^\s*(ls|pwd|cat|head|tail|grep|rg|find|git\s+status|git\s+log|git\s+diff|nvidia-smi|squeue|sacct|whoami|uname)\b",
+        r"^\s*(ls|pwd|cat|head|tail|grep|rg|find|git\s+status|git\s+log|git\s+diff|nvidia-smi|squeue|sacct|whoami|uname)(?=\s|$)",
     )
     l2_bash_patterns: tuple[str, ...] = (
-        r"^\s*(pytest|uv\s+run\s+pytest|python\s+-m\s+pytest|ruff\s+check)\b",
+        r"^\s*(pytest|uv\s+run\s+pytest|python\s+-m\s+pytest|ruff\s+check)(?=\s|$)",
     )
     l3_path_patterns: tuple[str, ...] = (
         r"(^|[/\\])\.env(\.|$)",
@@ -368,10 +368,10 @@ l3_bash_patterns = [
   "scancel",
 ]
 l1_bash_patterns = [
-  "^\\\\s*(ls|pwd|cat|head|tail|grep|rg|find|git\\\\s+status|git\\\\s+log|git\\\\s+diff|nvidia-smi|squeue|sacct|whoami|uname)\\\\b",
+  "^\\\\s*(ls|pwd|cat|head|tail|grep|rg|find|git\\\\s+status|git\\\\s+log|git\\\\s+diff|nvidia-smi|squeue|sacct|whoami|uname)(?=\\\\s|$)",
 ]
 l2_bash_patterns = [
-  "^\\\\s*(pytest|uv\\\\s+run\\\\s+pytest|python\\\\s+-m\\\\s+pytest|ruff\\\\s+check)\\\\b",
+  "^\\\\s*(pytest|uv\\\\s+run\\\\s+pytest|python\\\\s+-m\\\\s+pytest|ruff\\\\s+check)(?=\\\\s|$)",
 ]
 l3_path_patterns = [
   "(^|[/\\\\\\\\])\\\\.env(\\\\.|$)",

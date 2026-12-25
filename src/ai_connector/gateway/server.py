@@ -522,6 +522,15 @@ class _GatewayHTTPRequestHandler(BaseHTTPRequestHandler):
                 self._send_agent_error(exc)
             return
 
+        if path in {"/v1/approvals", "/v1/events", "/v1/artifacts"}:
+            try:
+                caller = self._resolve_caller_agent(body)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if caller:
+                body["agent_id"] = caller
+
         if path == "/v1/approvals":
             request_id = body.get("request_id") or body.get("approval_id")
             if body.get("source") == "codex_app_server" or str(request_id).startswith("apr_codex_"):
@@ -715,7 +724,14 @@ class BaseLocalIPCServer(ABC):
 
 class _ThreadingLoopbackHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
+    request_queue_size = 128
+
+    def server_bind(self) -> None:
+        # Windows 必须在绑定前声明独占，禁止其他监听者复用同一端口。
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(
         self,
