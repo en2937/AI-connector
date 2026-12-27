@@ -89,7 +89,9 @@ class CoreGatewayDaemon:
         else:
             self._desktop_presenter = None
 
+        self._agent_registry = AgentRegistry(config)
         self._approval_engine = ApprovalEngine(
+            agent_registry=self._agent_registry,
             storage=self._storage,
             risk_engine=self._risk_engine,
             info_generator=self._info_generator,
@@ -143,7 +145,6 @@ class CoreGatewayDaemon:
         )
 
         # 多 Agent 任务总线：配置声明的注册表 + Gateway 任务队列 + Mock/推送适配器
-        self._agent_registry = AgentRegistry(config)
         self._agent_task_manager = AgentTaskManager(
             storage=self._storage,
             registry=self._agent_registry,

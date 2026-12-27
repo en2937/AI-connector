@@ -15,6 +15,7 @@ import unicodedata
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from ai_connector.channels.base import (
@@ -23,6 +24,7 @@ from ai_connector.channels.base import (
     InteractionChannel,
 )
 from ai_connector.config import ApprovalConfig
+from ai_connector.gateway.agent_registry import AgentRegistry
 from ai_connector.gateway.attachment_guard import (
     AttachmentAuditResult,
     ValidatedAttachment,
@@ -68,6 +70,7 @@ class _PendingWaiter:
     session_id: str
     plan_hash: str
     original_payload: DualLayerPayload
+    trusted_roots: list[Path]
     card_message_id: str | None = None
     event: threading.Event = field(default_factory=threading.Event)
     decision: DecisionRecord | None = None
@@ -100,6 +103,7 @@ class ApprovalEngine:
         risk_engine: RiskEngine,
         info_generator: DualLayerInfoGenerator,
         approval_config: ApprovalConfig,
+        agent_registry: AgentRegistry | None = None,
         channel: InteractionChannel | None = None,
         desktop_presenter: DesktopPromptPresenter | None = None,
         on_task_followup_dispatched: Callable[[str, str | None], None] | None = None,
@@ -111,6 +115,7 @@ class ApprovalEngine:
         self._risk_engine = risk_engine
         self._info_generator = info_generator
         self._approval_config = approval_config
+        self._agent_registry = agent_registry
         self._channel = channel
         self._desktop_presenter = desktop_presenter
         self._on_task_followup_dispatched = on_task_followup_dispatched
@@ -322,7 +327,8 @@ class ApprovalEngine:
             normalized = trimmed
         label = "".join(ch for ch in normalized
                         if not ch.isspace() and not unicodedata.category(ch).startswith("P"))
-        return label in {"拒绝", "取消", "deny", "reject", "不同意", "不允许", "放弃", "暂不执行",
+        return label in {"拒绝执行", "拒絕執行", "取消执行", "取消執行",
+                         "拒绝", "取消", "deny", "reject", "不同意", "不允许", "放弃", "暂不执行",
                          "拒絕", "不允許", "放棄", "暫不執行", "cancel"}
 
     def submit_approval_request(
@@ -367,6 +373,9 @@ class ApprovalEngine:
             raise ValueError(f"timeout_seconds 必须为 1..86400 整数: {timeout_seconds!r}")
 
         cwd = context.get("cwd") if isinstance(context.get("cwd"), str) else None
+        # 仅 context.options 参与封签与发卡，拒绝错位或有歧义的预案。
+        if "options" in raw_request:
+            raise ValueError("审批预案必须放在 context.options 中")
         raw_options = context.get("options")
         options = (
             [str(item) for item in raw_options]
@@ -484,6 +493,7 @@ class ApprovalEngine:
                 session_id=session_id,
                 plan_hash=server_plan_hash,
                 original_payload=dual_payload,
+                trusted_roots=self._trusted_roots(raw_request, context, source),
             )
             self._pending[request_id] = waiter
 
@@ -687,6 +697,7 @@ class ApprovalEngine:
                 ) = self._prepare_card_attachments(
                     raw_attachments,
                     allowed_roots=self._extract_allowed_roots(context),
+                    trusted_roots=waiter.trusted_roots,
                     channel=channel,
                 )
                 if embedded_images or attachment_notes:
@@ -1386,6 +1397,7 @@ class ApprovalEngine:
                     ) = self._prepare_card_attachments(
                         raw_attachments,
                         allowed_roots=self._extract_allowed_roots(meta_dict),
+                        trusted_roots=self._trusted_roots(raw_event, meta_dict, source),
                         channel=channel,
                     )
                     if embedded_images or attachment_notes:
@@ -1419,6 +1431,20 @@ class ApprovalEngine:
                 pass
 
         return record, sent_message_id
+
+    def _trusted_roots(
+        self, frame: dict[str, Any], details: dict[str, Any], source: str,
+    ) -> list[Path]:
+        """身份冲突或缺少网关策略时禁止上传。"""
+        if self._agent_registry is None:
+            return []
+        outer = frame.get("agent_id", "")
+        inner = details.get("agent_id", "")
+        if not isinstance(outer, str) or not isinstance(inner, str):
+            return []
+        if outer and inner and outer.strip() != inner.strip():
+            return []
+        return self._agent_registry.attachment_roots((outer or inner).strip(), source)
 
     @staticmethod
     def _extract_allowed_roots(payload: dict[str, Any]) -> list[str]:
@@ -1455,6 +1481,7 @@ class ApprovalEngine:
         raw_attachments: Any,
         *,
         allowed_roots: list[str],
+        trusted_roots: list[Path],
         channel: InteractionChannel | None,
     ) -> tuple[
         tuple[tuple[str, str], ...],
@@ -1469,6 +1496,7 @@ class ApprovalEngine:
             raw_attachments,
             privacy_mode=self._info_generator._privacy_mode,
             allowed_roots=allowed_roots,
+            trusted_roots=trusted_roots,
         )
         embedded_images: list[tuple[str, str]] = []
         notes: list[str] = []
@@ -1558,6 +1586,7 @@ class ApprovalEngine:
             raw_attachments,
             privacy_mode=self._info_generator._privacy_mode,
             allowed_roots=allowed_roots,
+            trusted_roots=self._trusted_roots(raw_payload, raw_payload, source),
         )
         rejected_list = [
             {

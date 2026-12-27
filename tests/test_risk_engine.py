@@ -115,3 +115,39 @@ def test_invalid_regex_in_config_rejected(tmp_path) -> None:
     cfg_path.write_text(content, encoding="utf-8")
     with pytest.raises(ConfigValidationError):
         load_config(cfg_path)
+
+
+@pytest.mark.parametrize("command", [
+    "git status & del important.txt", "ls & powershell -Command calc",
+    "cat < .env", "cat < input.txt", "ls (pwd)", "ls > out", "ls.exe",
+    "find . -delete", 'find . -exec python -c "import os" {} +',
+    "find . -execdir echo", "find . -ok echo", "find . -okdir echo",
+    "find . -fls out", "find . -fprint out", "find . -fprint0 out", "find . -fprintf out",
+    "find . '-delete'", "find . -DELETE", "git diff --output=pwned.py",
+    "git log --output=.env", "git diff --output out", "git log -o out",
+    "git log --ext-diff", "git diff --textconv", "git status -c x=y",
+    "git diff --outpu=out", "git log-suffix", "rg --pre tool text",
+    "cat .env.", "grep -f.env input", "git log HEAD:.env",
+    "cat .env", "cat ~/.ssh/id_rsa", "head .ENV.local", "tail gateway.token",
+    "grep word .aws/credentials", "rg word .credentials.yaml", "cat id_ed25519",
+    "cat cert.PEM", "cat private.key", "cat config.toml", "cat state.db",
+    "cat .e?v", "cat .en''v", "cat train.py", "pytest --rootdir=other",
+    "uv run pytest -o x=y", "ruff check --fix", "nvidia-smi -f out",
+])
+def test_shell_requires_approval_for_unsafe_arguments(command: str) -> None:
+    engine = RiskEngine(ApprovalConfig())
+    for tool, key in (("Bash", "command"), ("run_command", "CommandLine")):
+        result = engine.evaluate(tool_name=tool, tool_input={key: command})
+        assert result.risk_level == RiskLevel.L3
+        assert result.requires_human_approval is True
+        assert result.auto_behavior is None
+
+
+def test_shell_legacy_patterns_and_readonly_arguments() -> None:
+    """旧版配置的单词边界不能放行同名前缀程序。"""
+    engine = RiskEngine(ApprovalConfig(l1_bash_patterns=(r"^ls\b",)))
+    assert engine.evaluate(tool_name="Bash", tool_input={"command": "ls-other"}).requires_human_approval
+    engine = RiskEngine(ApprovalConfig())
+    for command in ("find . -type f", "git diff --stat", "git log -n 2", "cat README.md", "rg -n text src"):
+        assert engine.evaluate(tool_name="Bash", tool_input={"command": command}).risk_level == RiskLevel.L1
+    assert engine.evaluate(tool_name="Shell", tool_input={"args": ["find", ".", "-delete"]}).requires_human_approval

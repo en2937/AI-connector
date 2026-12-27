@@ -110,7 +110,7 @@ _TOOLS_DEFINITION: list[dict[str, Any]] = [
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "可选工作区根目录（用于附件路径白名单校验）。",
+                    "description": "可选附件目录，限 MCP 启动目录及其子目录。",
                 },
             },
         },
@@ -144,7 +144,7 @@ _TOOLS_DEFINITION: list[dict[str, Any]] = [
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "可选工作区根目录（用于附件路径白名单校验）。",
+                    "description": "可选附件目录，限 MCP 启动目录及其子目录。",
                 },
             },
         },
@@ -391,6 +391,7 @@ class MCPStdioServer:
         out_stream: BinaryIO | None = None,
     ) -> None:
         self._ipc = ipc_client
+        self._base_cwd = Path.cwd().resolve()
         self._default_timeout = default_timeout_seconds
         self._codex_wait_only = codex_wait_only
         self._in = in_stream if in_stream is not None else sys.stdin.buffer
@@ -473,12 +474,7 @@ class MCPStdioServer:
                 event_frame["attachments"] = [
                     {"path": item.strip()} for item in raw_attachments[:8]
                 ]
-                raw_cwd = args.get("cwd")
-                effective_cwd = (
-                    raw_cwd.strip()
-                    if isinstance(raw_cwd, str) and raw_cwd.strip()
-                    else os.getcwd()
-                )
+                effective_cwd = self._attachment_cwd(args)
                 event_frame["metadata"] = {"allowed_roots": [effective_cwd]}
 
         agent_id = self._caller_agent_id()
@@ -517,6 +513,22 @@ class MCPStdioServer:
                 "isError": True,
             }
 
+    def _attachment_cwd(self, args: dict[str, Any]) -> str:
+        """附件目录只能在 MCP 启动目录内收窄。"""
+        raw = args.get("cwd", ".")
+        if not isinstance(raw, str) or not raw.strip():
+            raise _InvalidParamsError("cwd 必须是非空目录")
+        try:
+            candidate = self._base_cwd / raw.strip()
+            if candidate.drive.startswith("\\\\"):
+                raise _InvalidParamsError("cwd 必须是本地目录")
+            directory = candidate.resolve(strict=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise _InvalidParamsError("cwd 无法解析") from exc
+        if not directory.is_relative_to(self._base_cwd) or not directory.is_dir():
+            raise _InvalidParamsError("cwd 超出 MCP 工作区或不是目录")
+        return str(directory)
+
     def _call_send_artifact(self, args: dict[str, Any]) -> dict[str, Any]:
         raw_paths = args.get("paths")
         if (
@@ -527,12 +539,7 @@ class MCPStdioServer:
             raise _InvalidParamsError("send_artifact 需要非空字符串数组参数 paths")
 
         session_id = str(args.get("session_id") or "default").strip() or "default"
-        raw_cwd = args.get("cwd")
-        effective_cwd = (
-            raw_cwd.strip()
-            if isinstance(raw_cwd, str) and raw_cwd.strip()
-            else os.getcwd()
-        )
+        effective_cwd = self._attachment_cwd(args)
         payload: dict[str, Any] = {
             "session_id": session_id,
             "source": "mcp_server",

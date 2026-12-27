@@ -333,11 +333,12 @@ def test_mcp_stdio_reloads_token_created_after_startup(tmp_config_path: Path) ->
 
 
 def test_mcp_stdio_send_artifact_and_notify_attachments(
-    tmp_config_path: Path, tmp_path: Path
+    tmp_config_path: Path, tmp_path: Path, monkeypatch
 ) -> None:
     """跨独立子进程 Stdio 验证 send_artifact 推送图片/文件、拦截 .env 与 notify_progress 附带附件。"""
     workspace_dir = tmp_path / "ws"
     workspace_dir.mkdir()
+    monkeypatch.chdir(workspace_dir)
     plot_png = workspace_dir / "loss_curve.png"
     plot_png.write_bytes(b"\x89PNG\r\n\x1a\nfake-png-content")
     report_txt = workspace_dir / "metrics.txt"
@@ -391,6 +392,19 @@ def test_mcp_stdio_send_artifact_and_notify_attachments(
                 },
             )
             _rpc_notify(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+            for name, args in (
+                ("send_artifact", {"paths": [str(report_txt)], "cwd": ".."}),
+                ("notify_progress", {"attachments": [str(report_txt)], "cwd": str(tmp_path),
+                                     "voice_brief": "测试进度", "state": "Running"}),
+            ):
+                denied = _rpc_call(proc, {
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": {"name": name, "arguments": args},
+                })
+                assert denied["error"]["code"] == -32602
+                assert "cwd" in denied["error"]["message"]
+            assert not channel.sent_files and not channel.sent_event_cards
 
             # 1. 调用 send_artifact 主动推送图片、文档与敏感 .env（.env 必须被拦截）
             art_resp = _rpc_call(

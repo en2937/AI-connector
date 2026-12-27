@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import urllib.error
 import urllib.request
@@ -72,6 +73,38 @@ def test_redact_secrets_covers_keys_tokens_pem_urls_and_kv() -> None:
     assert "[REDACTED_PRIVATE_KEY]" in redacted
     assert "[REDACTED_CRED]" in redacted
     assert "Bearer [REDACTED_TOKEN]" in redacted
+
+
+@pytest.mark.parametrize(("original", "expected"), [
+    ("C:/Users/Alice/Desktop/test.txt", "~/Desktop/test.txt"),
+    (r"d:/USERS\alice\work", r"~\work"),
+    (r"C:\Users/Alice Smith/docs", "~/docs"),
+    ("C:/Users/Alice", "~"),
+    ("cmd C:/Users/a/x D:/Users/b/y", "cmd ~/x ~/y"),
+    ("C:/UsersBackup/Alice/test", "C:/UsersBackup/Alice/test"),
+])
+def test_windows_home_separators(original: str, expected: str) -> None:
+    assert redact_path(original) == expected
+    assert redact_path(expected) == expected
+
+
+def test_sensitive_field_suffixes_and_nested_values() -> None:
+    data = {
+        "feishu_app_secret": "sample one",
+        "providers": [{"openai_api_key": "sample two", "serviceAuthToken": ["sample three"]}],
+        "X-ACCESS-KEY": {"value": "sample four"},
+        "db.password": "sample five",
+        "token_count": 7, "secret_acc": 0.9, "monkey": "ok",
+    }
+    summary = summarize_tool_input_strict("call_mcp_tool", data)
+    parsed = json.loads(summary)
+    assert "sample" not in summary
+    assert summary.count("[REDACTED_SECRET]") == 5
+    assert (parsed["token_count"], parsed["secret_acc"], parsed["monkey"]) == (7, 0.9, "ok")
+    assert data["feishu_app_secret"] == "sample one"
+    assert "sample" not in sanitize_event_summary_strict(json.dumps(data))
+    assert redact_secrets("[INFO] remaining_tokens=42") == "[INFO] remaining_tokens=42"
+    assert redact_secrets('{"token_count": 7}') == '{"token_count": 7}'
 
 
 def test_redact_path_folds_windows_and_posix_home_dirs() -> None:

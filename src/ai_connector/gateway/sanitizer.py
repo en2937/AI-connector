@@ -54,7 +54,11 @@ _KV_SECRET_RE = re.compile(
 )
 
 # 6. 家目录路径脱敏（避免泄露本机用户名）
-_WIN_HOME_RE = re.compile(r"[A-Za-z]:\\Users\\[^\\/\s\"']+", re.IGNORECASE)
+_WIN_HOME_RE = re.compile(
+    r"""[A-Z]:[\\/]Users[\\/][^\\/:\s"']+"""
+    r"""(?:(?: +[^\\/:\s"']+)+(?=[\\/"']|$))?""",
+    re.IGNORECASE,
+)
 _POSIX_HOME_RE = re.compile(r"/(?:home|Users)/[^/\s\"']+")
 
 # 7. 代码编辑类工具（strict 模式下严禁外发源码正文与 Diff）
@@ -96,10 +100,41 @@ _SENSITIVE_FIELD_NAMES = frozenset(
         "token",
         "auth_token",
         "access_token",
+        "access_key",
+        "secret_key",
         "private_key",
         "authorization",
     }
 )
+
+
+def _is_sensitive_field(key: str) -> bool:
+    """识别带命名空间或驼峰前缀的凭据字段，保留 token_count 等指标。"""
+    key = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key)
+    normalized = re.sub(r"[-.\s]+", "_", key).lower()
+    return any(
+        normalized == name or normalized.endswith("_" + name)
+        for name in _SENSITIVE_FIELD_NAMES
+    )
+
+
+def _redact_json_fields(text: str) -> str:
+    """事件摘要和 debug 卡片可能已序列化为 JSON，按字段整体隐藏敏感值。"""
+    changed = False
+
+    def mask(fields: dict[str, Any]) -> dict[str, Any]:
+        nonlocal changed
+        for key in fields:
+            if _is_sensitive_field(key):
+                fields[key] = "[REDACTED_SECRET]"
+                changed = True
+        return fields
+
+    try:
+        obj = json.loads(text, object_hook=mask)
+    except (ValueError, RecursionError):
+        return text
+    return json.dumps(obj, ensure_ascii=False) if changed else text
 
 
 def _clamp_with_suffix(text: str, max_chars: int = _MAX_STRICT_SUMMARY_CHARS) -> str:
@@ -114,6 +149,8 @@ def redact_secrets(text: str) -> str:
     """对任意文本执行强正则脱敏，抹除私钥、Token、密码及带凭据 URL。"""
     if not text:
         return ""
+    if text.lstrip().startswith(("{", "[")):
+        text = _redact_json_fields(text)
     result = _PEM_PRIVATE_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)
     result = _URL_CRED_RE.sub(r"\1[REDACTED_CRED]@", result)
     result = _BEARER_RE.sub("Bearer [REDACTED_TOKEN]", result)
@@ -145,7 +182,7 @@ def _sanitize_value(value: Any, *, max_str_len: int = 160) -> Any:
             if key_str in _CODE_CONTENT_KEYS:
                 size_hint = len(v) if isinstance(v, (str, list, dict)) else "N/A"
                 sanitized[key_str] = f"<源码/Diff 已隐藏: {size_hint}>"
-            elif key_str.lower() in _SENSITIVE_FIELD_NAMES:
+            elif _is_sensitive_field(key_str):
                 sanitized[key_str] = "[REDACTED_SECRET]"
             else:
                 sanitized[key_str] = _sanitize_value(v, max_str_len=max_str_len)

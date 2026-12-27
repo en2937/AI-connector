@@ -70,6 +70,7 @@ class AgentRegistry:
         }
         self._delegation: DelegationConfig = config.delegation
         self._remote_launch = config.remote_launch
+        self._startup_dir = Path.cwd().resolve()
         self._allowed_operator_ids: frozenset[str] = frozenset(
             op.strip() for op in config.remote_launch.allowed_operator_ids if op.strip()
         )
@@ -138,6 +139,27 @@ class AgentRegistry:
     def get(self, agent_id: str) -> AgentConfig | None:
         """按 agent_id 查询声明式配置。"""
         return self._lookup_agent(agent_id)
+
+    def attachment_roots(self, agent_id: str, source: str) -> list[Path]:
+        """根据网关配置限定附件范围，指定 Agent 时不合并其他工作区。"""
+        roots: list[Path] = []
+        if agent_id and self._agents:
+            agent = self.get(agent_id)
+            if not agent or not agent.enabled:
+                return []
+            roots.extend(agent.workspace_roots)
+        else:
+            for agent in self._agents.values():
+                if agent.enabled:
+                    roots.extend(agent.workspace_roots)
+            if self._remote_launch.enabled:
+                roots.append(self._remote_launch.workspace_base_dir)
+            elif not self._agents and self._startup_dir.parent != self._startup_dir:
+                roots.append(self._startup_dir)
+
+        if source == "antigravity_hook" and agent_id in ("", "antigravity"):
+            roots.append(self._remote_launch.desktop_app_data_dir / "brain")
+        return roots
 
     def list_descriptors(self) -> list[dict[str, Any]]:
         """返回全部 AgentDescriptor（包含禁用项，便于审计与展示）。"""

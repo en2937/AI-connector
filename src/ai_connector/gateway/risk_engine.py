@@ -8,13 +8,43 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ai_connector.config import ApprovalConfig
+from ai_connector.gateway.attachment_guard import _is_sensitive_path
 from ai_connector.protocol import DecisionBehavior, DecisionReasonCode, RiskLevel
 
 # 检测复合 Shell 语法与命令拼接（管道、重定向、命令替换、分号、换行等），防止绕过白名单
-_SHELL_CHAIN_RE = re.compile(r"(;|&&|\|\||\||>>?|<<|\$\(|`|\r|\n)")
+_SHELL_CHAIN_RE = re.compile(r"[;&|<>()$^%!\x60\r\n]")
+# 仅对无需 Shell 展开、转义或引号解释的简单参数自动分级。
+_SIMPLE_COMMAND = re.compile(r"[\w./:@=+,~ \t-]+")
+_READONLY_OPTIONS = {
+    "find": r"-(?:name|iname|path|ipath|type|size|mtime|maxdepth|mindepth|print0?|empty|ls|[oa])",
+    "git": (
+        r"--(?:short|branch|porcelain|oneline|stat|cached|staged|name-only|name-status|"
+        r"no-color|no-patch|no-ext-diff|no-textconv|max-count=\d+)|-[sbpU]|-n\d*|-\d+|--"
+    ),
+    "rg": r"--(?:files|line-number|ignore-case|fixed-strings|count|type|glob)|-[inFlctg]+|--",
+    "nvidia-smi": r"-(?:L|q|i)|--(?:list-gpus|query-gpu=[\w,.-]+|format=[\w,]+)",
+}
+
+
+def _unsafe_arguments(command: str) -> bool:
+    """对具备写入或执行能力的命令只放行已知只读选项。"""
+    if not _SIMPLE_COMMAND.fullmatch(command):
+        return True
+    program, *args = command.split()
+    if program == "git" and (not args or args[0] not in {"status", "diff", "log"}):
+        return True
+    options = _READONLY_OPTIONS.get(program)
+    if options and any(arg.startswith("-") and not re.fullmatch(options, arg) for arg in args):
+        return True
+    if program in {"pytest", "python", "uv", "ruff"}:
+        unsafe = ("-o", "--override-ini", "--rootdir", "--fix", "--output")
+        return any(arg.startswith(unsafe) for arg in args)
+    return False
+
 
 _FILE_WRITE_TOOLS = frozenset(
     {
@@ -162,14 +192,35 @@ class RiskEngine:
                     matched_rule="bash_shell_chaining",
                     reason="检测到复合 Shell 语法（管道/拼接/重定向/子命令），强制 L3 审批",
                 )
+            if _unsafe_arguments(command_text):
+                return self._make_l3(
+                    matched_rule="bash_unsafe_arguments",
+                    reason="命令包含无法确认只读的参数或复杂语法",
+                )
+            program, *args = command_text.split()
+            for arg in args:
+                path = arg.partition("=")[2] if arg.startswith("-") and "=" in arg else arg
+                if program == "git" and ":" in path:
+                    path = path.split(":", 1)[1]
+                if program == "grep" and path.startswith("-f"):
+                    path = path[2:]
+                if _is_sensitive_path(Path(path)) or (
+                    program != "ls" and any(regex.search(path) for _, regex in self._l3_path_regexes)
+                ):
+                    return self._make_l3(
+                        matched_rule="bash_sensitive_path",
+                        reason="命令参数命中敏感路径规则",
+                    )
             for pat, compiled in self._l1_bash_regexes:
-                if compiled.search(command_text):
+                match = compiled.search(command_text)
+                if match and (match.end() == len(command_text) or command_text[match.end()].isspace()):
                     return self._make_l1(
                         matched_rule=f"l1_bash_pattern:{pat}",
                         reason=f"只读命令命中 L1 白名单 ({pat})",
                     )
             for pat, compiled in self._l2_bash_regexes:
-                if compiled.search(command_text):
+                match = compiled.search(command_text)
+                if match and (match.end() == len(command_text) or command_text[match.end()].isspace()):
                     return self._make_l2(
                         matched_rule=f"l2_bash_pattern:{pat}",
                         reason=f"测试/只读检查命令命中 L2 规则 ({pat})",

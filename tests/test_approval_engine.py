@@ -420,7 +420,7 @@ def test_dsh_tool_approval_rejects_pure_denial_labels_before_persistence(tmp_db_
     import pytest
     storage, channel, engine = _build_engine(tmp_db_path)
     try:
-        labels = ["拒绝", "取消", "DENY!", "reject", "不同意", "不允许", "放弃", "暂不执行",
+        labels = ["拒绝", "拒绝执行", "拒絕執行", "取消执行", "取消", "DENY!", "reject", "不同意", "不允许", "放弃", "暂不执行",
                   "拒绝（测试拒绝路径）", "　不同意！", "拒 绝。"]
         for i, option in enumerate(labels):
             key = f"dsh-denial-{i}"

@@ -39,6 +39,12 @@ _SENSITIVE_FILENAMES = frozenset(
         "id_ecdsa",
         "id_dsa",
         "credentials.json",
+        ".credentials.json",
+        ".credentials.yaml",
+        ".credentials.yml",
+        "credentials.yaml",
+        "credentials.yml",
+        "auth.json",
         "secrets.json",
         "secrets.yaml",
         "secrets.yml",
@@ -52,7 +58,7 @@ _SENSITIVE_EXTENSIONS = frozenset(
     {".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".kdbx"}
 )
 _SENSITIVE_DIR_PARTS = frozenset(
-    {".ai-connector", ".ssh", ".aws", ".gnupg", ".kube"}
+    {".ai-connector", ".ssh", ".aws", ".gnupg", ".kube", ".dsh", ".codex", ".claude"}
 )
 _POSIX_SENSITIVE_PREFIXES = ("/etc", "/proc", "/sys")
 
@@ -88,14 +94,19 @@ class AttachmentAuditResult:
 
 def _is_sensitive_path(candidate: Path) -> bool:
     """检查路径是否命中敏感文件名、密钥后缀或敏感系统/凭据目录。"""
-    name_lower = candidate.name.lower()
+    name_lower = candidate.name.lower().rstrip(" .")
+    if os.name == "nt" and (candidate.drive.startswith("\\\\") or ":" in candidate.name):
+        return True
     if name_lower in _SENSITIVE_FILENAMES or name_lower.startswith(".env."):
         return True
-    if candidate.suffix.lower() in _SENSITIVE_EXTENSIONS:
+    if Path(name_lower).suffix in _SENSITIVE_EXTENSIONS:
         return True
 
     parts_lower = [part.lower() for part in candidate.parts]
     if any(part in _SENSITIVE_DIR_PARTS for part in parts_lower):
+        return True
+
+    if (".gemini", "config") in zip(parts_lower, parts_lower[1:]):
         return True
 
     norm_posix = candidate.as_posix().lower()
@@ -121,8 +132,13 @@ def _resolve_allowed_roots(
         if not raw:
             continue
         try:
-            resolved = Path(raw).expanduser().resolve()
-        except OSError:
+            candidate = Path(raw).expanduser()
+            if not candidate.is_absolute() or candidate.drive.startswith("\\\\"):
+                continue
+            resolved = candidate.resolve(strict=True)
+            if not resolved.is_dir():
+                continue
+        except (OSError, RuntimeError, ValueError):
             continue
         if resolved not in roots:
             roots.append(resolved)
@@ -160,6 +176,7 @@ def validate_attachments(
     *,
     privacy_mode: str,
     allowed_roots: Sequence[str | Path] | None = None,
+    trusted_roots: Sequence[Path] | None = None,
     max_items: int = MAX_ATTACHMENTS_PER_BATCH,
 ) -> AttachmentAuditResult:
     """对候选附件列表执行隐私模式、敏感文件、目录越界、体积与数量安全审计。"""
@@ -167,6 +184,13 @@ def validate_attachments(
     rejected: list[RejectedAttachment] = []
     seen_resolved: set[Path] = set()
     resolved_roots = _resolve_allowed_roots(allowed_roots)
+    if trusted_roots is not None:
+        # 客户端只能缩小网关授权范围，空集合不代表无限制。
+        trusted = _resolve_allowed_roots(trusted_roots)
+        resolved_roots = [
+            root for root in resolved_roots
+            if any(root.is_relative_to(base) for base in trusted)
+        ]
     effective_max = max(1, int(max_items))
 
     for item in raw_items:
@@ -189,7 +213,13 @@ def validate_attachments(
             continue
 
         # 2. 对输入路径先做一次静态敏感黑名单检测（防止敏感文件名通过报错探测）
-        raw_candidate = Path(raw_path).expanduser()
+        try:
+            raw_candidate = Path(raw_path).expanduser()
+        except RuntimeError:
+            rejected.append(RejectedAttachment(
+                raw_path, display_name, "file_not_found", "无法解析用户目录",
+            ))
+            continue
         if _is_sensitive_path(raw_candidate):
             rejected.append(
                 RejectedAttachment(
@@ -201,9 +231,15 @@ def validate_attachments(
             )
             continue
 
-        # 若传入相对路径且存在 allowed_roots，优先在允许根目录下定位
+        if not resolved_roots:
+            rejected.append(RejectedAttachment(
+                raw_path, display_name, "outside_allowed_root", "未提供有效的工作区目录",
+            ))
+            continue
+
+        # 相对路径仅在允许根目录下定位
         target_candidate = raw_candidate
-        if not raw_candidate.is_absolute() and resolved_roots:
+        if not raw_candidate.is_absolute():
             for root in resolved_roots:
                 joined = root / raw_candidate
                 if joined.exists():
@@ -215,7 +251,7 @@ def validate_attachments(
         # 3. 文件存在性与常规文件校验
         try:
             resolved = target_candidate.resolve(strict=True)
-        except OSError:
+        except (OSError, ValueError, RuntimeError):
             rejected.append(
                 RejectedAttachment(
                     raw_path=raw_path,
@@ -238,7 +274,7 @@ def validate_attachments(
             continue
 
         # 4. allowed_roots 白名单防越界校验
-        if resolved_roots and not any(resolved.is_relative_to(root) for root in resolved_roots):
+        if not any(resolved.is_relative_to(root) for root in resolved_roots):
             rejected.append(
                 RejectedAttachment(
                     raw_path=raw_path,
